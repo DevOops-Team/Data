@@ -36,6 +36,7 @@ from . import layout
 from . import events
 from .config import Config
 from .download_watch import DownloadWatch, Watchdog
+from .evidence import jobset_name
 from .fencing import FencingTable
 from .log import log
 from .retry import CorruptError, RetryPolicy, is_transient
@@ -58,11 +59,20 @@ def _fail(code: int, reason: str, **detail) -> int:
 
 
 def failure_info(cfg: Config, code: int) -> dict:
-    """실패 정보 (job.init_failed payload · termination-log 공통)."""
-    return {"exit_code": code, "reason": FAILURE.get("reason", "unknown"), "job_id": cfg.job_id,
+    """실패 정보 (job.init_failed payload · termination-log 공통).
+
+    pod_uid · jobset_uid (GPU-322): 복구 컨트롤러는 둘 다 있어야 이 사건으로 복구한다(없으면 INIT_IDENTITY_MISSING HOLD).
+    pod_uid는 Downward API metadata.uid(POD_UID), jobset_uid는 펜싱 표의 내 JobSet UID. 모르면 칸을 넣지 않는다."""
+    info = {"exit_code": code, "reason": FAILURE.get("reason", "unknown"), "job_id": cfg.job_id,
             "generation": cfg.generation, "cluster": cfg.cluster, "rank": cfg.rank,
             "checkpoint_gen": FAILURE.get("checkpoint_gen"), "checkpoint_step": FAILURE.get("checkpoint_step"),
             "detail": FAILURE.get("detail", {})}
+    pod_uid = (os.environ.get("POD_UID") or "").strip()
+    if pod_uid:
+        info["pod_uid"] = pod_uid
+    if FAILURE.get("jobset_uid"):
+        info["jobset_uid"] = FAILURE["jobset_uid"]
+    return info
 
 
 def termination_message(cfg: Config, code: int) -> str:
@@ -128,6 +138,10 @@ def _run(cfg: Config, fencing: FencingTable, store: Store, policy: RetryPolicy, 
     if item is None:
         return _fail(EXIT_NO_ITEM, "init.no_item", job_id=cfg.job_id)
     FAILURE.update(checkpoint_gen=item.approved_gen, checkpoint_step=item.approved_step, ddb_generation=item.generation)
+    # 실패 사건의 JobSet 신원 (GPU-322): 복구로 뜬 세대면 relocator가 펜싱 표에 적은 내 JobSet(이름이 같을 때)의 UID.
+    # 관리 클러스터 UID라 EKS Pod는 직접 모르므로 재개 증거와 같은 규칙(한송이 11/23 합의). 추측하지 않는다.
+    if item.new_jobset_uid and item.new_jobset_name == jobset_name(cfg.job_id, cfg.generation):
+        FAILURE["jobset_uid"] = item.new_jobset_uid
 
     # 1. 세대 확인
     if item.generation != cfg.generation:
