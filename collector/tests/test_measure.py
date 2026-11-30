@@ -196,6 +196,37 @@ def test_manual_injection_reports_estimate_error(conn):
     assert rows[0][1] == datetime.fromisoformat(T("19:05")) and float(rows[0][2]) == 5.0     # 추정이 주입보다 5초 늦음
 
 
+def _injected_job(conn, *, node="n1"):
+    """작업 J에 10:10:00 수동 주입. 세대 1은 10:09까지 진행."""
+    from collector import injection
+    event(conn, "job.progress", T("09:00"), job="J", gen=1, payload={"status": "RUNNING", "step": 50})
+    injection.add(conn.cursor(), at=injection.parse_at("2026-11-17 10:10:00"), node=node, kind="other", job_id="J")
+
+
+def test_signal_without_node_links_to_injection_by_job(conn):
+    """GPU-321: 분류기 신호에 node가 비어도(jobset failed) 같은 작업이면 주입에 엮는다."""
+    _injected_job(conn)
+    event(conn, "fault.detected", T("12:30"), job="J", gen=1, node=None, payload={"ts": T("12:10"), "dedup_key": "dn"})
+    rows = conn.execute("SELECT start_source, detect_s, classify_s FROM data.v_incidents").fetchall()
+    assert [(r[0], float(r[1]), float(r[2])) for r in rows] == [("manual", 150.0, 150.0)]   # 주입 한 줄만, 자연 장애 행 없음
+
+
+def test_late_signal_of_same_job_links_beyond_15_minutes(conn):
+    """GPU-321: 통신 차단처럼 학습이 오래 멈춘 뒤에야 온 신호(주입 뒤 20분)도 같은 작업이면 엮는다."""
+    _injected_job(conn, node="n9")
+    event(conn, "fault.detected", T("30:00"), job="J", gen=1, node="n1", payload={"ts": T("29:50"), "dedup_key": "dl"})
+    rows = conn.execute("SELECT start_source, detect_s FROM data.v_incidents").fetchall()
+    assert [(r[0], float(r[1])) for r in rows] == [("manual", 1200.0)]
+
+
+def test_other_job_on_same_node_keeps_15_minute_window(conn):
+    """다른 작업의 같은 노드 신호는 지금처럼 15분 창 (GPU-269): 20분 뒤 신호는 별도 장애."""
+    _injected_job(conn)
+    event(conn, "fault.detected", T("30:00"), job="K", gen=1, node="n1", payload={"ts": T("29:50"), "dedup_key": "dk"})
+    rows = conn.execute("SELECT start_source, job_id, detect_s FROM data.v_incidents ORDER BY injected_at").fetchall()
+    assert [(r[0], r[1]) for r in rows] == [("manual", "J"), ("signal", "K")] and rows[0][2] is None
+
+
 def test_grafana_can_read_view_with_evidence(pg_dsn, conn):
     import psycopg
     _natural_fault_with_failure(conn)
