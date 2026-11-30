@@ -18,7 +18,8 @@
   - ettr: (할당 − 정지 − 재계산) ÷ 할당. 할당 = 첫 시작 → 마지막 종료, 정지 = 세대가 바뀔 때마다 장애 시작
     → 새 세대 시작, 재계산 = 날아간 step × step 시간. 아직 안 끝난 작업은 비움
   - 장애 시작(v_incidents.injected_at, db/007): 수동 주입 기록(data.injections, python -m collector.injection add) →
-    옛 fault.injected 사건 → 둘 다 없으면 분류기 첫 신호의 payload.ts (GPU-239). 장애 기록이 없으면 옛 세대 종료부터
+    옛 fault.injected 사건 → 둘 다 없으면 분류기 첫 신호의 payload.ts (GPU-239), 단 그보다 이른 같은 세대의 실패
+    증거(job.failed · job.init_failed · job.progress FAILED/STOPPED)가 있으면 그 시각 (db/011, GPU-316). 장애 기록이 없으면 옛 세대 종료부터
 """
 from __future__ import annotations
 
