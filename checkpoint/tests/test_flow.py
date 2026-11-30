@@ -142,6 +142,43 @@ def test_corrupted_checkpoint_blocks_start(names, fencing, store, tmp_path):
     assert {k: ev["payload"][k] for k in ("exit_code", "reason", "rank", "checkpoint_gen", "checkpoint_step")} == {
         "exit_code": 7, "reason": "corrupt", "rank": 0, "checkpoint_gen": 1, "checkpoint_step": 100}
     assert pub.flushed
+    # 신원을 모르면 칸을 넣지 않는다 (추측 금지 → 복구 컨트롤러가 INIT_IDENTITY_MISSING HOLD, GPU-322)
+    assert "pod_uid" not in ev["payload"] and "jobset_uid" not in ev["payload"]
+
+
+def test_init_failure_carries_pod_and_jobset_identity(names, fencing, store, tmp_path, monkeypatch):
+    """GPU-322: 복구로 뜬 세대의 init 실패는 pod_uid(Downward API) · jobset_uid(펜싱 표의 내 JobSet)를 싣는다."""
+    from ckpt.evidence import jobset_name
+    fencing.create_job(JOB)
+    c = Config(**{**cfg(names, tmp_path, gen=1, rank=0, cluster="eks-a", pod="p").__dict__, "world_size": 1})
+    assert init_run(c, fencing, store) == EXIT_OK
+    fake_save(c, 100)
+    Sidecar(c, fencing, store, heartbeat_seconds=0).tick()
+    store.s3.put_object(Bucket=store.bucket, Key=layout.s3_step_prefix(JOB, 1, 100) + "__0_0.distcp", Body=b"broken")
+    fencing.start_recovery(JOB, 1, "r1")
+    fencing.advance_generation(JOB, 1, "r1")
+
+    def set_jobset(name):
+        fencing.ddb.update_item(TableName=fencing.table, Key={"job_id": {"S": JOB}},
+                                UpdateExpression="SET new_jobset_name = :n, new_jobset_uid = :u",
+                                ExpressionAttributeValues={":n": {"S": name}, ":u": {"S": "uid-mgmt-g2"}})
+
+    c2 = Config(**{**c.__dict__, "generation": 2, "ckpt_dir": tmp_path / "p2" / "ckpt"})
+    monkeypatch.setenv("POD_UID", "pod-uid-1")
+    set_jobset(jobset_name(JOB, 2))
+    assert init_run(c2, fencing, store) == EXIT_CORRUPT
+    pub = FakePublisher()
+    init_main.publish_failure(c2, EXIT_CORRUPT, pub)
+    payload = pub.sent[0][2]["payload"]
+    assert (payload["pod_uid"], payload["jobset_uid"]) == ("pod-uid-1", "uid-mgmt-g2")
+    assert json.loads(termination_message(c2, EXIT_CORRUPT))["jobset_uid"] == "uid-mgmt-g2"
+
+    # 펜싱 표가 다른 JobSet(옛 세대 이름)을 가리키면 jobset_uid는 넣지 않는다
+    set_jobset(jobset_name(JOB, 1))
+    assert init_run(c2, fencing, store) == EXIT_CORRUPT
+    pub = FakePublisher()
+    init_main.publish_failure(c2, EXIT_CORRUPT, pub)
+    assert "jobset_uid" not in pub.sent[0][2]["payload"] and pub.sent[0][2]["payload"]["pod_uid"] == "pod-uid-1"
 
 
 class FakePublisher:
