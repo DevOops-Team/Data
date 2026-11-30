@@ -157,3 +157,47 @@ def test_injection_cli_add_list_delete(conn):
     with pytest.raises(ValueError):
         injection.add(cur, at=injection.parse_at("2026-11-20 14:00"), node="n1", kind="bogus")
     assert injection.delete(cur, iid) and injection.recent(cur) == []
+
+
+# ---- 장애 시작 추정: 신호보다 이른 실패 증거 (GPU-316, db/011) ----
+
+def _natural_fault_with_failure(conn, *, failed_at="19:02", gen=1):
+    """scenario처럼 세대 1이 18:30까지 진행하다 장애. 주입 기록 없이 분류기 신호(ts 19:10)만 있다."""
+    _scenario_without_injection_event(conn)
+    event(conn, "job.failed", T(failed_at), job="J", gen=gen)                 # JobSet Failed 조건 시각 (k8s)
+
+
+def test_natural_fault_starts_at_earliest_failure_evidence(conn):
+    _natural_fault_with_failure(conn)
+    event(conn, "job.progress", T("19:05"), job="J", gen=1, payload={"status": "STOPPED", "step": 500})
+    rows = conn.execute("SELECT start_source, injected_at, detect_s, est_start_at, start_estimate_err_s "
+                        "FROM data.v_incidents").fetchall()
+    assert len(rows) == 1
+    src, start, detect, est, err = rows[0]
+    assert src == "evidence" and start == datetime.fromisoformat(T("19:02"))   # 신호 ts(19:10)보다 이른 job.failed
+    assert float(detect) == 28.0                                              # 10:19:02 → 감지 10:19:30
+    assert est == start and err is None                                       # 주입 기록이 없으니 오차 없음
+
+
+def test_evidence_ignores_other_generation_and_before_last_running(conn):
+    _scenario_without_injection_event(conn)
+    event(conn, "job.failed", T("19:02"), job="J", gen=7)                     # 다른 세대
+    event(conn, "job.progress", T("18:20"), job="J", gen=1, payload={"status": "FAILED"})  # 마지막 RUNNING(18:30) 전
+    rows = conn.execute("SELECT start_source, injected_at FROM data.v_incidents").fetchall()
+    assert rows == [("signal", datetime.fromisoformat(T("19:10")))]
+
+
+def test_manual_injection_reports_estimate_error(conn):
+    _natural_fault_with_failure(conn, failed_at="19:05")
+    from collector import injection
+    injection.add(conn.cursor(), at=injection.parse_at("2026-11-17 10:19:00"), node="n1", kind="trainer_kill", job_id="J")
+    rows = conn.execute("SELECT start_source, est_start_at, start_estimate_err_s FROM data.v_incidents").fetchall()
+    assert len(rows) == 1 and rows[0][0] == "manual"
+    assert rows[0][1] == datetime.fromisoformat(T("19:05")) and float(rows[0][2]) == 5.0     # 추정이 주입보다 5초 늦음
+
+
+def test_grafana_can_read_view_with_evidence(pg_dsn, conn):
+    import psycopg
+    _natural_fault_with_failure(conn)
+    with psycopg.connect(pg_dsn["grafana"]) as g:                             # events 권한 없이 뷰만 읽는 계정
+        assert g.execute("SELECT start_source FROM data.v_incidents").fetchone() == ("evidence",)
