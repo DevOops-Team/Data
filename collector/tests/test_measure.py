@@ -227,6 +227,30 @@ def test_other_job_on_same_node_keeps_15_minute_window(conn):
     assert [(r[0], r[1]) for r in rows] == [("manual", "J"), ("signal", "K")] and rows[0][2] is None
 
 
+# ---- 자연 장애 중복 제거: 같은 작업 · 세대의 rank별 신호는 한 장애 (GPU-339, db/013) ----
+
+def test_natural_fault_signals_of_each_rank_are_one_incident(conn):
+    """분류기가 rank마다(노드마다) 낸 신호는 dedup_key가 달라도 같은 작업 · 세대면 한 줄."""
+    event(conn, "job.progress", T("00:00"), job="N", gen=1, payload={"status": "RUNNING", "step": 10})
+    event(conn, "fault.detected", T("05:00"), job="N", gen=1, node="n1", payload={"ts": T("04:50"), "dedup_key": "a|n1"})
+    event(conn, "fault.detected", T("05:00"), job="N", gen=1, node="n2", payload={"ts": T("04:50"), "dedup_key": "b|n2"})
+    rows = conn.execute("SELECT start_source, job_id FROM data.v_incidents").fetchall()
+    assert rows == [("signal", "N")]
+
+
+def test_natural_faults_of_different_generations_stay_separate(conn):
+    event(conn, "fault.detected", T("05:00"), job="N", gen=1, node="n1", payload={"ts": T("04:50"), "dedup_key": "a"})
+    event(conn, "fault.detected", T("05:30"), job="N", gen=2, node="n1", payload={"ts": T("05:20"), "dedup_key": "b"})
+    assert conn.execute("SELECT count(*) FROM data.v_incidents").fetchone()[0] == 2
+
+
+def test_natural_faults_far_apart_in_same_generation_stay_separate(conn):
+    """같은 세대라도 120초를 넘게 떨어진 신호는 별개 장애 (복구가 막혀 같은 세대에 다시 난 경우)."""
+    event(conn, "fault.detected", T("05:00"), job="N", gen=1, node="n1", payload={"ts": T("04:50"), "dedup_key": "a"})
+    event(conn, "fault.detected", T("09:00"), job="N", gen=1, node="n1", payload={"ts": T("08:50"), "dedup_key": "b"})
+    assert conn.execute("SELECT count(*) FROM data.v_incidents").fetchone()[0] == 2
+
+
 def test_grafana_can_read_view_with_evidence(pg_dsn, conn):
     import psycopg
     _natural_fault_with_failure(conn)
