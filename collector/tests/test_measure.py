@@ -227,8 +227,75 @@ def test_other_job_on_same_node_keeps_15_minute_window(conn):
     assert [(r[0], r[1]) for r in rows] == [("manual", "J"), ("signal", "K")] and rows[0][2] is None
 
 
+# ---- 자연 장애 중복 제거: 같은 작업 · 세대의 rank별 신호는 한 장애 (GPU-339, db/013) ----
+
+def test_natural_fault_signals_of_each_rank_are_one_incident(conn):
+    """분류기가 rank마다(노드마다) 낸 신호는 dedup_key가 달라도 같은 작업 · 세대면 한 줄."""
+    event(conn, "job.progress", T("00:00"), job="N", gen=1, payload={"status": "RUNNING", "step": 10})
+    event(conn, "fault.detected", T("05:00"), job="N", gen=1, node="n1", payload={"ts": T("04:50"), "dedup_key": "a|n1"})
+    event(conn, "fault.detected", T("05:00"), job="N", gen=1, node="n2", payload={"ts": T("04:50"), "dedup_key": "b|n2"})
+    rows = conn.execute("SELECT start_source, job_id FROM data.v_incidents").fetchall()
+    assert rows == [("evidence", "N")]          # 진행 한 번 뒤 5분 침묵 = 조용히 멈춤 → 마지막 정상 진행이 시작 (GPU-340)
+
+
+def test_natural_faults_of_different_generations_stay_separate(conn):
+    event(conn, "fault.detected", T("05:00"), job="N", gen=1, node="n1", payload={"ts": T("04:50"), "dedup_key": "a"})
+    event(conn, "fault.detected", T("05:30"), job="N", gen=2, node="n1", payload={"ts": T("05:20"), "dedup_key": "b"})
+    assert conn.execute("SELECT count(*) FROM data.v_incidents").fetchone()[0] == 2
+
+
+def test_natural_faults_far_apart_in_same_generation_stay_separate(conn):
+    """같은 세대라도 120초를 넘게 떨어진 신호는 별개 장애 (복구가 막혀 같은 세대에 다시 난 경우)."""
+    event(conn, "fault.detected", T("05:00"), job="N", gen=1, node="n1", payload={"ts": T("04:50"), "dedup_key": "a"})
+    event(conn, "fault.detected", T("09:00"), job="N", gen=1, node="n1", payload={"ts": T("08:50"), "dedup_key": "b"})
+    assert conn.execute("SELECT count(*) FROM data.v_incidents").fetchone()[0] == 2
+
+
 def test_grafana_can_read_view_with_evidence(pg_dsn, conn):
     import psycopg
     _natural_fault_with_failure(conn)
     with psycopg.connect(pg_dsn["grafana"]) as g:                             # events 권한 없이 뷰만 읽는 계정
         assert g.execute("SELECT start_source FROM data.v_incidents").fetchone() == ("evidence",)
+
+
+# ---- 조용히 멈춘 장애: 시작 = 마지막 정상 진행 시각 (GPU-340, db/014) ----
+
+def _silent_stall(conn):
+    """작업 S: 세대 1이 10:00:30까지 30초마다 진행하다 멈춤 → 10분 뒤 job.failed(10:10:00) → 신호(ts 10:10:10, 발행 10:10:40)."""
+    for sec in ("00:00", "00:30"):
+        event(conn, "job.progress", T(sec), job="S", gen=1, payload={"status": "RUNNING", "step": 100})
+    event(conn, "job.failed", T("10:00"), job="S", gen=1)
+    event(conn, "fault.detected", T("10:40"), job="S", gen=1, node="n1", payload={"ts": T("10:10"), "dedup_key": "s"})
+
+
+def test_silent_stall_starts_at_last_running_progress(conn):
+    _silent_stall(conn)
+    rows = conn.execute("SELECT start_source, injected_at, detect_s FROM data.v_incidents").fetchall()
+    assert [(r[0], r[1], float(r[2])) for r in rows] == [("evidence", datetime.fromisoformat(T("00:30")), 610.0)]
+
+
+def test_silent_stall_estimate_error_against_manual_injection(conn):
+    """주입 시각과 비교: 멈춘 직후 주입이면 오차가 초 단위 (GPU-316의 failed 시각 기준이면 약 570초였다)."""
+    _silent_stall(conn)
+    from collector import injection
+    injection.add(conn.cursor(), at=injection.parse_at("2026-11-17 10:00:31"), node="n1", kind="network", job_id="S")
+    rows = conn.execute("SELECT start_source, est_start_at, start_estimate_err_s FROM data.v_incidents").fetchall()
+    assert len(rows) == 1 and rows[0][0] == "manual"
+    assert rows[0][1] == datetime.fromisoformat(T("00:30")) and float(rows[0][2]) == -1.0
+
+
+def test_progress_that_ended_long_before_is_not_a_stall_start(conn):
+    """마지막 진행이 30분보다 더 전이면 장애 시작으로 잡지 않고 신호 시각을 쓴다."""
+    event(conn, "job.progress", T("00:00"), job="S", gen=1, payload={"status": "RUNNING", "step": 100})
+    event(conn, "fault.detected", T("40:30"), job="S", gen=1, node="n1", payload={"ts": T("40:00"), "dedup_key": "s"})
+    rows = conn.execute("SELECT start_source, injected_at FROM data.v_incidents").fetchall()
+    assert rows == [("signal", datetime.fromisoformat(T("40:00")))]
+
+
+def test_short_gap_keeps_failure_evidence_time(conn):
+    """공백이 90초 안이면(바로 죽은 장애) 지금처럼 실패 증거 시각."""
+    event(conn, "job.progress", T("00:00"), job="S", gen=1, payload={"status": "RUNNING", "step": 100})
+    event(conn, "job.failed", T("01:05"), job="S", gen=1)
+    event(conn, "fault.detected", T("01:30"), job="S", gen=1, node="n1", payload={"ts": T("01:10"), "dedup_key": "s"})
+    rows = conn.execute("SELECT start_source, injected_at FROM data.v_incidents").fetchall()
+    assert rows == [("evidence", datetime.fromisoformat(T("01:05")))]
