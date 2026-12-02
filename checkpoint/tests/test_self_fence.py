@@ -114,3 +114,57 @@ def test_pod_index_prefers_job_completion_index(tmp_path, monkeypatch):
     assert pod_index(_cfg(tmp_path, rank=0)) == 3
     monkeypatch.delenv("JOB_COMPLETION_INDEX")
     assert pod_index(_cfg(tmp_path, rank=2)) == 2
+
+
+# ---------- Pod 이름 · UID · 노드 (GPU-285) ----------
+def _pods(fencing):
+    raw = fencing.get(JOB).raw
+    return {k: {a: v["S"] for a, v in m["M"].items()} for k, m in raw["self_fence_pods"]["M"].items()} \
+        if "self_fence_pods" in raw else None
+
+
+def test_pod_identity_is_recorded_per_index(fencing):
+    _job(fencing)
+    _advance(fencing, 2)
+    p0 = {"name": "trainer-0-0-abcde", "uid": "uid-0", "node": "ip-10-0-1-1"}
+    p1 = {"name": "trainer-0-1-fghij", "uid": "uid-1", "node": "ip-10-0-1-2"}
+    assert fencing.record_self_fence(JOB, 1, "eks-a", 2, 0, p0) == "reset"
+    assert fencing.record_self_fence(JOB, 1, "eks-a", 2, 1, p1) == "added"
+    assert _pods(fencing) == {"0": p0, "1": p1}
+    assert _fields(fencing)[:2] == (1, [0, 1])                             # 번호 집합은 그대로
+
+
+def test_next_generation_reset_drops_old_pods(fencing):
+    _job(fencing)
+    _advance(fencing, 2)
+    fencing.record_self_fence(JOB, 1, "eks-a", 2, 0, {"name": "old-0", "uid": "u-old", "node": "n1"})
+    _advance(fencing, 3)
+    new = {"name": "gen2-1", "uid": "u-new", "node": "n2"}
+    assert fencing.record_self_fence(JOB, 2, "eks-b", 2, 1, new) == "reset"
+    assert _pods(fencing) == {"1": new}                                    # 옛 세대 Pod 정보가 섞이지 않음
+
+
+def test_record_without_identity_keeps_working_and_mixed_versions(fencing):
+    _job(fencing)
+    _advance(fencing, 2)
+    assert fencing.record_self_fence(JOB, 1, "eks-a", 2, 0) == "reset"     # 옛 버전 사이드카: 번호만
+    assert _pods(fencing) is None
+    # 같은 세대에 Pod 정보 없는 기록이 이미 있어도 새 버전 Pod는 번호를 더한다 (정보는 못 남김)
+    assert fencing.record_self_fence(JOB, 1, "eks-a", 2, 1, {"name": "p1", "uid": "u1", "node": "n"}) == "added"
+    assert _fields(fencing)[:2] == (1, [0, 1])
+
+
+def test_sidecar_reads_downward_api_env(fencing, store, tmp_path, monkeypatch):
+    monkeypatch.setenv("JOB_COMPLETION_INDEX", "1")
+    monkeypatch.setenv("POD_NAME", "trainer-0-1-xyz")
+    monkeypatch.setenv("POD_UID", "uid-xyz")
+    monkeypatch.setenv("NODE_NAME", "ip-10-0-2-2")
+    _job(fencing)
+    _advance(fencing, 2)
+    sc = Sidecar(_cfg(tmp_path, rank=1), fencing, store, heartbeat_seconds=0)
+    assert sc.record_self_fence() == "reset"
+    assert _pods(fencing) == {"1": {"name": "trainer-0-1-xyz", "uid": "uid-xyz", "node": "ip-10-0-2-2"}}
+    monkeypatch.delenv("POD_UID")
+    monkeypatch.delenv("NODE_NAME")
+    assert sc.record_self_fence() == "added"                               # 아는 칸만 남긴다
+    assert _pods(fencing)["1"] == {"name": "trainer-0-1-xyz"}

@@ -73,12 +73,13 @@ class Sidecar:
         진짜 펜싱인지는 DynamoDB 조건 generation > 내 세대가 판단: 정상 완료 · 사용자 중단 · 항목 없음은 skipped.
         연결 오류는 짧게 재시도."""
         index = pod_index(self.cfg)
+        pod = pod_identity()
         for i in range(tries):
             try:
                 res = self.fencing.record_self_fence(self.cfg.job_id, self.cfg.generation, self.cfg.cluster,
-                                                     self.cfg.world_size, index)
+                                                     self.cfg.world_size, index, pod)
                 log("sidecar.self_fence", result=res, generation=self.cfg.generation, pod_index=index,
-                    reason=self.stop_reason)
+                    reason=self.stop_reason, **{f"pod_{k}": v for k, v in pod.items()})
                 return res
             except Exception as e:  # noqa: BLE001
                 log("sidecar.self_fence_error", error=repr(e), attempt=i + 1)
@@ -307,6 +308,12 @@ def pod_index(cfg: Config) -> int:
     jobspec RANK도 같은 값(job-completion-index 어노테이션)이지만 쿠버네티스가 넣는 JOB_COMPLETION_INDEX를 먼저 본다."""
     v = os.environ.get("JOB_COMPLETION_INDEX")
     return int(v) if v not in (None, "") else cfg.rank
+
+
+def pod_identity() -> dict:
+    """내 Pod 이름 · UID · 노드 (Downward API env POD_NAME · POD_UID · NODE_NAME, GPU-285). 없는 칸은 뺀다"""
+    env = {"name": "POD_NAME", "uid": "POD_UID", "node": "NODE_NAME"}
+    return {k: v for k, e in env.items() if (v := (os.environ.get(e) or "").strip())}
 
 
 ALIVE_FILE = "/tmp/sidecar-alive"  # ADR-44: jobspec exec liveness probe가 이 파일의 시각을 본다

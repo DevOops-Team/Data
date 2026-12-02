@@ -224,26 +224,47 @@ class FencingTable:
             raise
 
     # ---------- 자기 펜싱 기록 (모든 Pod 사이드카, GPU-257) ----------
-    def record_self_fence(self, job_id: str, gen: int, cluster: str, world_size: int, pod_index: int) -> str:
+    def record_self_fence(self, job_id: str, gen: int, cluster: str, world_size: int, pod_index: int,
+                          pod: dict | None = None) -> str:
         """펜싱 STOP 뒤 trainer가 끝난 Pod가 '세대 gen의 Pod pod_index 종료'를 남긴다 → relocator 종료 증거 (GPU-255).
         같은 세대 기록이 있으면 self_fence_ranks에 ADD, 없거나 옛 세대 기록이면 내 번호 하나로 새로 SET
         (옛 세대 번호가 섞이지 않게). 공통 조건 generation > gen: 정말 새 세대가 올라간 경우만 쓰고,
-        더 새 세대(self_fence_gen > gen)의 기록은 건드리지 않는다. 결과: "added" · "reset" · "skipped"(조건 불일치)"""
+        더 새 세대(self_fence_gen > gen)의 기록은 건드리지 않는다. 결과: "added" · "reset" · "skipped"(조건 불일치)
+        pod (GPU-285): {"name" · "uid" · "node"} 중 아는 것. self_fence_pods[번호]에 같이 남겨, 같은 번호 자리의
+        대체 Pod와 구분할 수 있게 한다(비교는 복구 컨트롤러). 모르면 번호만 남긴다."""
         t = now_iso()
+        pod = {k: v for k, v in (pod or {}).items() if v}
+        idx = str(pod_index)
+        pod_item = {"M": {k: {"S": str(v)} for k, v in pod.items()}} if pod else None
         add = dict(
             UpdateExpression="SET self_fence_at = :t ADD self_fence_ranks :r",
             ConditionExpression="generation > :g AND self_fence_gen = :g",
-            ExpressionAttributeValues={":g": {"N": str(gen)}, ":r": {"NS": [str(pod_index)]}, ":t": {"S": t}},
+            ExpressionAttributeValues={":g": {"N": str(gen)}, ":r": {"NS": [idx]}, ":t": {"S": t}},
         )
+        add_pod = dict(
+            UpdateExpression="SET self_fence_at = :t, self_fence_pods.#i = :p ADD self_fence_ranks :r",
+            ConditionExpression="generation > :g AND self_fence_gen = :g AND attribute_exists(self_fence_pods)",
+            ExpressionAttributeNames={"#i": idx},
+            ExpressionAttributeValues={":g": {"N": str(gen)}, ":r": {"NS": [idx]}, ":t": {"S": t}, ":p": pod_item},
+        ) if pod else None
+        reset_values = {":g": {"N": str(gen)}, ":c": {"S": cluster}, ":w": {"N": str(world_size)},
+                        ":r": {"NS": [idx]}, ":t": {"S": t}}
+        reset_set = ("SET self_fence_gen = :g, self_fence_cluster = :c, self_fence_world_size = :w,"
+                     " self_fence_at = :t")
+        if pod:
+            reset_set += ", self_fence_pods = :pods"
+            reset_values[":pods"] = {"M": {idx: pod_item}}
         reset = dict(
-            UpdateExpression=("SET self_fence_gen = :g, self_fence_cluster = :c, self_fence_world_size = :w,"
-                              " self_fence_ranks = :r, self_fence_at = :t"),
+            UpdateExpression=reset_set + ", self_fence_ranks = :r",
             ConditionExpression="generation > :g AND (attribute_not_exists(self_fence_gen) OR self_fence_gen < :g)",
-            ExpressionAttributeValues={":g": {"N": str(gen)}, ":c": {"S": cluster}, ":w": {"N": str(world_size)},
-                                       ":r": {"NS": [str(pod_index)]}, ":t": {"S": t}},
+            ExpressionAttributeValues=reset_values,
         )
-        # add → reset → add: 두 Pod가 동시에 처음 쓰면 한쪽 reset이 실패하므로 add로 한 번 더
-        for name, req in (("added", add), ("reset", reset), ("added", add)):
+        # add → reset → add: 두 Pod가 동시에 처음 쓰면 한쪽 reset이 실패하므로 add로 한 번 더.
+        # Pod 정보 칸이 없는 같은 세대 기록(옛 버전 사이드카가 쓴 것)에는 번호만 더한다
+        steps = [("added", add_pod or add), ("reset", reset), ("added", add_pod or add)]
+        if add_pod:
+            steps.append(("added", add))
+        for name, req in steps:
             try:
                 self.ddb.update_item(TableName=self.table, Key={"job_id": {"S": job_id}}, **req)
                 return name
