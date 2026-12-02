@@ -299,3 +299,66 @@ def test_short_gap_keeps_failure_evidence_time(conn):
     event(conn, "fault.detected", T("01:30"), job="S", gen=1, node="n1", payload={"ts": T("01:10"), "dedup_key": "s"})
     rows = conn.execute("SELECT start_source, injected_at FROM data.v_incidents").fetchall()
     assert rows == [("evidence", datetime.fromisoformat(T("01:05")))]
+
+
+# ---- 복구 구간별 시간 (GPU-267, db/015) ----
+
+PHASES = "fence_s, submit_s, place_s, admit_s, pods_s, step_s, classify_s, mttr_s"
+
+
+def _phase_events(conn, *, fenced="19:50", submitted="20:00", placed="20:20", admitted="20:25"):
+    """scenario(J: 주입 10:19:00, 분류 19:30, Pod Ready · 첫 step 23:00)에 복구 구간 사건을 더한다."""
+    if fenced:
+        event(conn, "job.fenced", T(fenced), job="J", gen=1)
+    if submitted:
+        event(conn, "job.submitted", T(submitted), job="J", gen=2)
+    if placed:
+        event(conn, "job.placed", T(placed), job="J", gen=2)
+    if admitted:
+        event(conn, "job.admitted", T(admitted), job="J", gen=2)
+
+
+def _phases(conn):
+    return [None if x is None else float(x) for x in conn.execute(f"SELECT {PHASES} FROM data.v_incident_phases").fetchone()]
+
+
+def test_phases_split_mttr_and_sum_back(scenario):
+    _phase_events(scenario)
+    p = _phases(scenario)
+    assert p == [20.0, 10.0, 20.0, 5.0, 155.0, 0.0, 30.0, 240.0]
+    assert sum(p[:6]) + p[6] == p[7]                                       # 구간을 모두 더하면 MTTR
+
+
+def test_phases_without_fenced_event_measure_submit_from_classified(scenario):
+    _phase_events(scenario, fenced=None)                                   # job.fenced가 안 오는 복구가 많다 (운영 24건 중 14건)
+    p = _phases(scenario)
+    assert p == [None, 30.0, 20.0, 5.0, 155.0, 0.0, 30.0, 240.0]           # 분류(19:30) → 제출(20:00) = 30초
+    assert sum(x for x in p[:6] if x is not None) + p[6] == p[7]
+
+
+def test_late_fenced_of_next_generation_is_not_used(scenario):
+    _phase_events(scenario)
+    event(scenario, "job.fenced", T("23:30"), job="J", gen=2)              # 제출 뒤에 나온 다음 세대의 펜싱
+    assert _phases(scenario)[0] == 20.0                                    # 분류 ~ 제출 사이의 펜싱만 씀
+
+
+def test_phase_missing_event_leaves_it_and_next_empty(scenario):
+    _phase_events(scenario, placed=None)                                   # job.placed가 없음
+    p = _phases(scenario)
+    assert p == [20.0, 10.0, None, None, 155.0, 0.0, 30.0, 240.0]          # 배치 · 입장 구간만 비고 나머지는 그대로
+
+
+def test_phases_ignore_old_generation_and_user_restart_submit(scenario):
+    event(scenario, "job.submitted", T("00:00"), job="J", gen=1)           # 분류 전 옛 제출은 아님
+    event(scenario, "job.admitted", T("00:10"), job="J", gen=1)
+    event(scenario, "job.submitted", T("19:55"), job="J", gen=3, payload={"restart_reason": "user"})  # 사용자 다시 시작
+    _phase_events(scenario)
+    p = _phases(scenario)
+    assert p[1] == 10.0 and p[3] == 5.0                                    # 제출 20:00(세대 2)을 기준으로 잡음
+
+
+def test_grafana_can_read_phases(pg_dsn, scenario):
+    import psycopg
+    _phase_events(scenario)
+    with psycopg.connect(pg_dsn["grafana"]) as g:                             # events 권한 없이 뷰만 읽는 계정
+        assert float(g.execute("SELECT mttr_s FROM data.v_incident_phases").fetchone()[0]) == 240.0
