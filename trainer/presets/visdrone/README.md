@@ -22,6 +22,8 @@ python publish.py --root /path/v2 --bucket devoops-prod-ckpt-947027666399-us-eas
 ```
 
 SHA256·크기·원본 장수를 검증한다. 각 객체를 S3에 올린 뒤 크기·SHA256 메타데이터를 확인하고 manifest를 마지막에 조건부 생성한다.
+main PR의 `## 릴리스 노트`에는 `<type>: 요약`과 `Refs: GPU-n` 항목만 넣고, 그 섹션 안에 별도 설명 문장을 덧붙이지 않는다.
+
 이미 게시한 버전은 덮어쓰지 않는다. v1 학습은 `/data`를 읽기 전용으로 마운트하지만 기존 코드는 baseline 이미지를 `/data/yolo-baseline`에 저장해 학습 시작 전에 실패했다. v2는 baseline 추론 결과를 임시 쓰기 경로에 보관하고 체크포인트로 복사한다. 모델과 데이터는 검증된 v1 객체와 바이트 단위로 동일하며, 수정된 `code/train.py`만 바뀐다. Backend named_datasets는 v2로 지정한다.
 
 ## 전후 비교
