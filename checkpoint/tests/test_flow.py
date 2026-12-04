@@ -181,6 +181,52 @@ def test_init_failure_carries_pod_and_jobset_identity(names, fencing, store, tmp
     assert "jobset_uid" not in pub.sent[0][2]["payload"] and pub.sent[0][2]["payload"]["pod_uid"] == "pod-uid-1"
 
 
+def test_first_run_jobset_uid_waits_for_backend_record(names, fencing, store, tmp_path, monkeypatch):
+    """GPU-322: 첫 실행은 Backend가 JobSet 생성 뒤 적는 jobset_name · jobset_uid를 쓴다. 늦으면 실패 보고 전에 다시 읽는다."""
+    from ckpt.evidence import jobset_name
+    fencing.create_job(JOB)
+    c = Config(**{**cfg(names, tmp_path, gen=1, rank=0, cluster="eks-a", pod="p").__dict__, "world_size": 1})
+    assert init_run(c, fencing, store) == EXIT_OK
+    fake_save(c, 100)
+    Sidecar(c, fencing, store, heartbeat_seconds=0).tick()
+    store.s3.put_object(Bucket=store.bucket, Key=layout.s3_step_prefix(JOB, 1, 100) + "__0_0.distcp", Body=b"broken")
+    c1 = Config(**{**c.__dict__, "ckpt_dir": tmp_path / "again" / "ckpt"})
+
+    def record(name):
+        fencing.ddb.update_item(TableName=fencing.table, Key={"job_id": {"S": JOB}},
+                                UpdateExpression="SET jobset_name = :n, jobset_uid = :u",
+                                ExpressionAttributeValues={":n": {"S": name}, ":u": {"S": "uid-mgmt-g1"}})
+
+    # 기록이 끝내 없으면 5번(10초) 기다린 뒤 칸 없이 보고
+    waits = []
+    monkeypatch.setattr(init_main.time, "sleep", waits.append)
+    assert init_run(c1, fencing, store) == EXIT_CORRUPT
+    init_main.await_jobset_uid(c1, fencing)
+    assert waits == [2] * 5 and "jobset_uid" not in init_main.failure_info(c1, EXIT_CORRUPT)
+
+    # 기다리는 동안 Backend가 적으면 그 값을 싣고 멈춘다
+    waits.clear()
+
+    def late(seconds):
+        waits.append(seconds)
+        record(jobset_name(JOB, 1))
+
+    monkeypatch.setattr(init_main.time, "sleep", late)
+    init_main.await_jobset_uid(c1, fencing)
+    assert waits == [2] and init_main.failure_info(c1, EXIT_CORRUPT)["jobset_uid"] == "uid-mgmt-g1"
+
+    # 처음부터 있으면 기다리지 않는다
+    waits.clear()
+    assert init_run(c1, fencing, store) == EXIT_CORRUPT
+    init_main.await_jobset_uid(c1, fencing)
+    assert waits == [] and init_main.failure_info(c1, EXIT_CORRUPT)["jobset_uid"] == "uid-mgmt-g1"
+
+    # 다른 이름(옛 세대)의 기록은 쓰지 않는다
+    record(jobset_name(JOB, 2))
+    assert init_run(c1, fencing, store) == EXIT_CORRUPT
+    assert "jobset_uid" not in init_main.failure_info(c1, EXIT_CORRUPT)
+
+
 class FakePublisher:
     def __init__(self):
         self.sent, self.flushed = [], False

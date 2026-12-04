@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -49,6 +50,7 @@ EXIT_OK, EXIT_GEN, EXIT_OWNER, EXIT_DOWNLOAD, EXIT_MISMATCH, EXIT_NO_ITEM, EXIT_
 FAILURE: dict = {}
 TERMINATION_LIMIT = 4096  # 쿠버네티스 terminationMessage 한도 (바이트)
 EVENT_TIMEOUT_MS = 20_000  # 실패 사건 전달 재시도 상한. init 컨테이너가 오래 붙잡혀 복구가 늦어지지 않게
+UID_REREADS, UID_REREAD_SECONDS = 5, 2  # 실패 때 JobSet UID가 없으면 펜싱 표 다시 읽기 (최대 10초)
 
 
 def _fail(code: int, reason: str, **detail) -> int:
@@ -58,11 +60,40 @@ def _fail(code: int, reason: str, **detail) -> int:
     return code
 
 
+def _note_jobset_uid(cfg: Config, item) -> None:
+    uid = item.jobset_uid_for(jobset_name(cfg.job_id, cfg.generation))
+    if uid:
+        FAILURE["jobset_uid"] = uid
+
+
+def await_jobset_uid(cfg: Config, fencing: FencingTable) -> None:
+    """실패를 보고하기 직전, JobSet UID를 아직 모르면 펜싱 표를 다시 읽는다 (GPU-322, 한송이 12/4 합의).
+
+    Backend는 JobSet을 만든 뒤에 UID를 적으므로 init이 먼저 실패할 수 있다. job.init_failed는 한 번만 보내므로
+    보내기 전에 기다린다. 정상 시작은 기다리지 않는다. 항목이 없거나 DynamoDB에 못 닿은 실패는 다시 읽지 않는다."""
+    if FAILURE.get("jobset_uid") or FAILURE.get("reason") in ("no_item", "ddb_unreachable"):
+        return
+    for attempt in range(UID_REREADS + 1):
+        if attempt:
+            time.sleep(UID_REREAD_SECONDS)
+        try:
+            item = fencing.get(cfg.job_id)
+        except Exception as e:  # noqa: BLE001 — 신원 확인 때문에 실패 보고를 놓치지 않는다
+            log("init.jobset_uid_read_failed", error=repr(e))
+            return
+        if item is not None:
+            _note_jobset_uid(cfg, item)
+        if FAILURE.get("jobset_uid"):
+            return
+    log("init.jobset_uid_unknown", waited_s=UID_REREADS * UID_REREAD_SECONDS)
+
+
 def failure_info(cfg: Config, code: int) -> dict:
     """실패 정보 (job.init_failed payload · termination-log 공통).
 
     pod_uid · jobset_uid (GPU-322): 복구 컨트롤러는 둘 다 있어야 이 사건으로 복구한다(없으면 INIT_IDENTITY_MISSING HOLD).
-    pod_uid는 Downward API metadata.uid(POD_UID), jobset_uid는 펜싱 표의 내 JobSet UID. 모르면 칸을 넣지 않는다."""
+    pod_uid는 Downward API metadata.uid(POD_UID), jobset_uid는 펜싱 표의 내 JobSet UID(JobItem.jobset_uid_for).
+    모르면 칸을 넣지 않는다."""
     info = {"exit_code": code, "reason": FAILURE.get("reason", "unknown"), "job_id": cfg.job_id,
             "generation": cfg.generation, "cluster": cfg.cluster, "rank": cfg.rank,
             "checkpoint_gen": FAILURE.get("checkpoint_gen"), "checkpoint_step": FAILURE.get("checkpoint_step"),
@@ -99,7 +130,7 @@ def run(cfg: Config, fencing: FencingTable, store: Store, policy: RetryPolicy | 
     FAILURE.clear()
     watch = watch or DownloadWatch(init_started=policy._t0)
     store.progress, store.watch = watch.add, watch
-    dog = Watchdog(watch, on_watch_fail or (lambda r, d: _abort_download(cfg, r, d)),
+    dog = Watchdog(watch, on_watch_fail or (lambda r, d: _abort_download(cfg, fencing, r, d)),
                    on_watch_warn or (lambda r, d: _publish_slow(cfg, d)))
     dog.start()
     try:
@@ -109,9 +140,10 @@ def run(cfg: Config, fencing: FencingTable, store: Store, policy: RetryPolicy | 
         store.progress = store.watch = None
 
 
-def _abort_download(cfg: Config, reason: str, detail: dict) -> None:
+def _abort_download(cfg: Config, fencing: FencingTable, reason: str, detail: dict) -> None:
     """감시 스레드에서: 실패를 보고하고 init을 바로 끝낸다 (download_file은 블로킹이라 끊을 수 없음)."""
     code = _fail(EXIT_DOWNLOAD, f"init.download_{reason}", transient=(reason == "stalled"), **detail)
+    await_jobset_uid(cfg, fencing)
     report_failure(cfg, code)
     os._exit(code)
 
@@ -138,10 +170,9 @@ def _run(cfg: Config, fencing: FencingTable, store: Store, policy: RetryPolicy, 
     if item is None:
         return _fail(EXIT_NO_ITEM, "init.no_item", job_id=cfg.job_id)
     FAILURE.update(checkpoint_gen=item.approved_gen, checkpoint_step=item.approved_step, ddb_generation=item.generation)
-    # 실패 사건의 JobSet 신원 (GPU-322): 복구로 뜬 세대면 relocator가 펜싱 표에 적은 내 JobSet(이름이 같을 때)의 UID.
-    # 관리 클러스터 UID라 EKS Pod는 직접 모르므로 재개 증거와 같은 규칙(한송이 11/23 합의). 추측하지 않는다.
-    if item.new_jobset_uid and item.new_jobset_name == jobset_name(cfg.job_id, cfg.generation):
-        FAILURE["jobset_uid"] = item.new_jobset_uid
+    # 실패 사건의 JobSet 신원 (GPU-322): 펜싱 표에 적힌 내 JobSet(이름이 같을 때)의 관리 클러스터 UID.
+    # EKS Pod는 직접 모르므로 JobSet을 만든 쪽(relocator · Backend)이 적은 값을 쓴다. 추측하지 않는다.
+    _note_jobset_uid(cfg, item)
 
     # 1. 세대 확인
     if item.generation != cfg.generation:
@@ -252,8 +283,10 @@ def report_failure(cfg: Config, code: int) -> None:
 
 def main() -> None:
     cfg = Config.from_env()
-    code = run(cfg, FencingTable(cfg.table, region=cfg.region), Store(cfg.bucket, region=cfg.region))
+    fencing = FencingTable(cfg.table, region=cfg.region)
+    code = run(cfg, fencing, Store(cfg.bucket, region=cfg.region))
     if code != EXIT_OK:
+        await_jobset_uid(cfg, fencing)
         report_failure(cfg, code)
     sys.exit(code)
 
