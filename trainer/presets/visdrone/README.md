@@ -1,6 +1,6 @@
 # YOLO26n · VisDrone 프리셋 (GPU-337)
 
-프론트 학습 이름에 `yolo`를 입력하면 `datasets/yolo26n-visdrone/v1/`의 모델·데이터·코드를 사용한다.
+프론트 학습 이름에 `yolo`를 입력하면 `datasets/yolo26n-visdrone/v2/`의 모델·데이터·코드를 사용한다.
 업로드 없이 다음 → 최종 확인 → 학습 시작을 누른다. EKS 생성과 실제 GPU 학습 검증은 별도이며 아직 수행하지 않았다.
 Data trainer 이미지에 ultralytics 8.4.226과 checkpoint_artifacts 지원이 포함된 버전을 먼저 배포하고 Backend·Frontend를 반영해야 한다.
 
@@ -17,12 +17,14 @@ Data trainer 이미지에 ultralytics 8.4.226과 checkpoint_artifacts 지원이 
 원본 train/val ZIP과 yolo26n.pt를 downloads 디렉터리에 둔다.
 
 ```sh
-python prepare.py --downloads /path/downloads --output /path/v1
-python publish.py --root /path/v1 --bucket devoops-prod-ckpt-947027666399-us-east-2 --profile devoops
+python prepare.py --downloads /path/downloads --output /path/v2
+python publish.py --root /path/v2 --bucket devoops-prod-ckpt-947027666399-us-east-2 --prefix datasets/yolo26n-visdrone/v2/ --profile devoops
 ```
 
 SHA256·크기·원본 장수를 검증한다. 각 객체를 S3에 올린 뒤 크기·SHA256 메타데이터를 확인하고 manifest를 마지막에 조건부 생성한다.
-이미 게시한 버전은 덮어쓰지 않는다. 코드나 데이터가 바뀌면 새 버전과 Backend named_datasets의 version을 함께 반영한다.
+main PR의 `## 릴리스 노트`에는 `<type>: 요약`과 `Refs: GPU-n` 항목만 넣고, 그 섹션 안에 별도 설명 문장을 덧붙이지 않는다.
+
+이미 게시한 버전은 덮어쓰지 않는다. v1 학습은 `/data`를 읽기 전용으로 마운트하지만 기존 코드는 baseline 이미지를 `/data/yolo-baseline`에 저장해 학습 시작 전에 실패했다. v2는 baseline 추론 결과를 임시 쓰기 경로에 보관하고 체크포인트로 복사한다. 모델과 데이터는 검증된 v1 객체와 바이트 단위로 동일하며, 수정된 `code/train.py`만 바뀐다. Backend named_datasets는 v2로 지정한다.
 
 ## 전후 비교
 
@@ -39,5 +41,5 @@ SHA256·크기·원본 장수를 검증한다. 각 객체를 S3에 올린 뒤 �
 후자는 false discovery rate이며 TN을 쓰는 false positive rate와 구분한다. score 0·class 0/11 영역에 예측 면적의 50% 초과가 겹치면 평가에서 제외한다.
 5장 지표는 전체 val mAP 또는 공식 VisDrone 평가를 대신하지 않는다. 오탐 감소나 품질 향상은 실제 학습 후 수치로 판단한다.
 
-로컬 검증: 순수 함수 테스트, 실제 가중치 strict load, CPU 2개 샘플 loss/backward, 5장 추론.
-GPU 수렴·학습 시간·메모리·다중 rank 재개·EKS/사이드카 업로드는 미검증이다.
+로컬 검증: 순수 함수 테스트, 실제 가중치 strict load, CPU 2개 샘플 loss/backward, 실제 가중치·VisDrone 데이터로 1 step 및 5쌍 비교 이미지 생성.
+GPU 수렴·학습 시간·메모리·다중 rank 재개·EKS/사이드카 업로드는 미검증이다. 수정 코드는 Session 생성 뒤 모델 초기화와 baseline 추론을 하므로 이 단계의 예외도 FAILED progress에 기록된다.

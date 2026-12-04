@@ -142,28 +142,37 @@ def main():
     if cfg.training_mode != 'ddp' or cfg.finetune.method != 'full':
         raise ValueError('YOLO preset requires full DDP')
     torch.manual_seed(cfg.seed)
-    model = build_model(root)
-    baseline = root / 'yolo-baseline'
-    if int(os.environ.get('RANK', '0')) == 0:
-        evaluate(model, root, baseline)
+    # /data is the verified, read-only dataset mount. Evaluation outputs are ephemeral.
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix='yolo-baseline-') as scratch:
+        baseline = Path(scratch)
 
-    def artifacts(wrapped, path, step, total):
-        if step != total:
-            return
-        original = wrapped.module
-        after = evaluate(original, root, Path(path), prefix='yolo-after-')
-        for file in baseline.iterdir():
-            shutil.copyfile(file, Path(path) / f'yolo-before-{file.name}')
-        before = json.loads((baseline / 'metrics.json').read_text())
-        (Path(path) / 'yolo-comparison.json').write_text(json.dumps({'before': before, 'after': after}, indent=2))
+        def initialize_model():
+            # fit() opens Session first, so setup/inference errors also produce FAILED progress.
+            model = build_model(root)
+            if torch.cuda.is_available():
+                model = model.to(torch.device('cuda', int(os.environ.get('LOCAL_RANK', '0'))))
+            if int(os.environ.get('RANK', '0')) == 0:
+                evaluate(model, root, baseline)
+            return model
 
-    def loss_fn(wrapped, batch):
-        loss, _ = wrapped(batch)
-        return loss.sum()
+        def artifacts(wrapped, path, step, total):
+            if step != total:
+                return
+            original = wrapped.module
+            after = evaluate(original, root, Path(path), prefix='yolo-after-')
+            for file in baseline.iterdir():
+                shutil.copyfile(file, Path(path) / f'yolo-before-{file.name}')
+            before = json.loads((baseline / 'metrics.json').read_text())
+            (Path(path) / 'yolo-comparison.json').write_text(json.dumps({'before': before, 'after': after}, indent=2))
 
-    ckpt.fit(model=model, dataset=lambda: DetectionDataset(root), loss_fn=loss_fn, collate_fn=collate,
-             optimizer=lambda params: torch.optim.AdamW(params, lr=cfg.learning_rate, weight_decay=.0005),
-             config=(cfg, digest), checkpoint_artifacts=artifacts)
+        def loss_fn(wrapped, batch):
+            loss, _ = wrapped(batch)
+            return loss.sum()
+
+        ckpt.fit(model=initialize_model, dataset=lambda: DetectionDataset(root), loss_fn=loss_fn, collate_fn=collate,
+                 optimizer=lambda params: torch.optim.AdamW(params, lr=cfg.learning_rate, weight_decay=.0005),
+                 config=(cfg, digest), checkpoint_artifacts=artifacts)
 
 
 if __name__ == '__main__':
