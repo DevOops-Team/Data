@@ -33,20 +33,32 @@ def _free_port() -> int:
 
 @pytest.fixture(scope="session")
 def pg_dsn():
-    if not (PG_BIN / "initdb").exists():
-        pytest.skip(f"PostgreSQL 바이너리 없음: {PG_BIN}")
-    tmp = Path(tempfile.mkdtemp(prefix="collector-pg-"))
-    data, port = tmp / "data", _free_port()
-    subprocess.run([PG_BIN / "initdb", "-D", data, "-U", "postgres", "-A", "trust", "--no-sync", "-E", "UTF8"],
-                   check=True, capture_output=True)
-    subprocess.run([PG_BIN / "pg_ctl", "-D", data, "-l", tmp / "log", "-w", "start",
-                    "-o", f"-p {port} -k {tmp} -c listen_addresses=127.0.0.1 -c fsync=off"], check=True, capture_output=True)
-    admin = f"host=127.0.0.1 port={port} user=postgres dbname=postgres"
-    with psycopg.connect(admin, autocommit=True) as c:
-        c.execute("CREATE ROLE data_app LOGIN")
-        c.execute("CREATE DATABASE gpuf_data OWNER data_app")
-        c.execute("CREATE ROLE grafana_ro LOGIN")              # 운영의 대시보드 읽기 계정 (003 · 007 · 008 권한 확인용)
-    base = f"host=127.0.0.1 port={port} dbname=gpuf_data"
+    external = os.environ.get("COLLECTOR_TEST_PG_DSN")
+    tmp = None
+    if external:
+        # Use only a disposable test database; this fixture creates roles and replaces its schema.
+        base = external
+        with psycopg.connect(f"{base} user=postgres", autocommit=True) as c:
+            c.execute("DROP SCHEMA IF EXISTS data CASCADE")
+            for role in ("data_app", "grafana_ro"):
+                if not c.execute("SELECT 1 FROM pg_roles WHERE rolname=%s", (role,)).fetchone():
+                    c.execute(f"CREATE ROLE {role} LOGIN")
+            c.execute("GRANT CREATE ON DATABASE gpuf_data TO data_app")
+    else:
+        if not (PG_BIN / "initdb").exists():
+            pytest.skip(f"PostgreSQL 바이너리 없음: {PG_BIN}")
+        tmp = Path(tempfile.mkdtemp(prefix="collector-pg-"))
+        data, port = tmp / "data", _free_port()
+        subprocess.run([PG_BIN / "initdb", "-D", data, "-U", "postgres", "-A", "trust", "--no-sync", "-E", "UTF8"],
+                       check=True, capture_output=True)
+        subprocess.run([PG_BIN / "pg_ctl", "-D", data, "-l", tmp / "log", "-w", "start",
+                        "-o", f"-p {port} -k {tmp} -c listen_addresses=127.0.0.1 -c fsync=off"], check=True, capture_output=True)
+        admin = f"host=127.0.0.1 port={port} user=postgres dbname=postgres"
+        with psycopg.connect(admin, autocommit=True) as c:
+            c.execute("CREATE ROLE data_app LOGIN")
+            c.execute("CREATE DATABASE gpuf_data OWNER data_app")
+            c.execute("CREATE ROLE grafana_ro LOGIN")
+        base = f"host=127.0.0.1 port={port} dbname=gpuf_data"
     with psycopg.connect(f"{base} user=data_app", autocommit=True) as c:
         c.execute("CREATE SCHEMA data")
         c.execute("GRANT USAGE ON SCHEMA data TO grafana_ro")
@@ -105,11 +117,16 @@ def pg_dsn():
     with psycopg.connect(f"{base} user=data_app", autocommit=True) as c:
         c.execute(sql015)
         c.execute(sql015)                                        # 다시 실행해도 안전한지
+    sql016 = (ROOT / "db" / "016_ui_incident_events.sql").read_text()
+    with psycopg.connect(f"{base} user=data_app", autocommit=True) as c:
+        c.execute(sql016)
+        c.execute(sql016)
     yield {"owner": f"{base} user=data_app", "collector": f"{base} user=data_collector",
            "exporter": f"{base} user=postgres_exporter", "backend": f"{base} user=backend_ro",
            "grafana": f"{base} user=grafana_ro"}
-    subprocess.run([PG_BIN / "pg_ctl", "-D", data, "-m", "immediate", "stop"], capture_output=True)
-    shutil.rmtree(tmp, ignore_errors=True)
+    if tmp is not None:
+        subprocess.run([PG_BIN / "pg_ctl", "-D", data, "-m", "immediate", "stop"], capture_output=True)
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 @pytest.fixture
