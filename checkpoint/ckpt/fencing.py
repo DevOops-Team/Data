@@ -75,6 +75,17 @@ class JobItem:
     def new_jobset_uid(self) -> str | None:
         return self._s("new_jobset_uid")
 
+    def jobset_uid_for(self, name: str) -> str | None:
+        """이름이 name인 JobSet의 관리 클러스터 UID. 이름이 다르면(옛 세대 등) None (GPU-322).
+
+        복구로 뜬 세대는 relocator의 new_jobset_name · new_jobset_uid,
+        Backend가 만든 실행(첫 실행 · 사용자 다시 시작)은 jobset_name · jobset_uid."""
+        if self.new_jobset_name == name and self.new_jobset_uid:
+            return self.new_jobset_uid
+        if self._s("jobset_name") == name:
+            return self._s("jobset_uid") or None
+        return None
+
 
 class FencingTable:
     def __init__(self, table: str, client=None, region: str = "us-east-2"):
