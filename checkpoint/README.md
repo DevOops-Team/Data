@@ -44,7 +44,7 @@ python -m ckpt.sidecar            # 계속 실행 (--once: 한 사이클만)
 | `checkpoint_gen` · `checkpoint_step` | **실제로 복원하려던 체크포인트.** 코드 7이면 받다가 깨진 것. 복원 전에 실패하면 그때 DynamoDB 승인본, 없으면 null. 복구 컨트롤러가 정한 복원 지점과 다르면 HOLD (한송이 11/17) | 1 · 750 |
 | `detail` | 이유별 상세 (`env_gen` · `ddb_gen` · `error` …) | `{"error": "체크섬 불일치 …"}` |
 | `pod_uid` | 실패한 Pod의 UID. 환경 변수 `POD_UID`(Downward API `metadata.uid`, Backend jobspec). 없으면 칸을 넣지 않음 (GPU-322) | `0c1f…` |
-| `jobset_uid` | 이 실행의 관리 클러스터 JobSet UID. 펜싱 표 `new_jobset_name`이 내 이름(`job-{작업}-g{세대 4자리}`)과 같을 때 `new_jobset_uid` — 재개 증거와 같은 규칙. 첫 실행 · 다른 JobSet이면 칸을 넣지 않음 (GPU-322) | `217e…` |
+| `jobset_uid` | 이 실행의 관리 클러스터 JobSet UID. 펜싱 표에서 JobSet 이름이 내 이름(`job-{작업}-g{세대 4자리}`)과 같은 짝의 UID: 복구 세대는 `new_jobset_name` · `new_jobset_uid`(relocator), 첫 실행 · 사용자 다시 시작은 `jobset_name` · `jobset_uid`(Backend가 JobSet 생성 뒤 기록). 실패 때 없으면 2초 간격으로 최대 10초 다시 읽고, 그래도 없으면 칸을 넣지 않음 (GPU-322) | `217e…` |
 
 복구 컨트롤러는 `pod_uid` · `jobset_uid`가 둘 다 있어야 이 사건으로 복구한다. 없으면 `INIT_IDENTITY_MISSING`으로 HOLD (K8s `recovery-controller/recovery/init_failure.py`). 추측해 채우지 않는다.
 
