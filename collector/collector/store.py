@@ -47,6 +47,20 @@ def insert_reject(cur: Cursor, topic: str, partition: int, offset: int, error: s
 def derive(cur: Cursor, e: Event) -> str | None:
     """파생 테이블 갱신. 갱신한 테이블 이름(없으면 None)."""
     t = e.type
+    if (e.topic == "gpu.fault" and t == "fault.detected"
+            and e.payload.get("category") == "app" and e.payload.get("suggested_action") == "refuse"):
+        if not e.job_id or e.generation is None or e.generation < 1:
+            raise DeriveSkip("app/refuse 사건에 job_id · 양수 generation 없음")
+        p = e.payload
+        raw = p.get("raw") if isinstance(p.get("raw"), dict) else {}
+        cur.execute("""INSERT INTO data.training_refusals
+            (event_id,job_id,generation,occurred_at,reason_code,message,recovery_id)
+            VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(event_id) DO NOTHING""",
+            (e.event_id,e.job_id,e.generation,e.occurred_at,
+             str(p.get("reason_code") or p.get("reason") or "app/refuse"),
+             str(p.get("message") or raw.get("log_line") or p.get("reason") or "자동 복구가 거절되었습니다.")[:2000],
+             str(p.get("recovery_id") or p.get("request_id") or "")))
+        return "training_refusals"
     if t == "experiment.started":
         _experiment_started(cur, e)
         return "experiments"

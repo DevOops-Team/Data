@@ -127,3 +127,20 @@ B=172.30.0.40:9092,172.30.0.41:9092,172.30.0.42:9092
 python3 e2e_events.py --prefix t1 --topic job.lifecycle | /opt/kafka/bin/kafka-console-producer.sh \
   --bootstrap-server $B --topic job.lifecycle --producer-property acks=all --property parse.key=true --property key.separator='|'
 ```
+
+
+### Training · Admin 사건 조회 (GPU-352)
+
+분류기 실제 발행 계약인 **topic `gpu.fault`, type `fault.detected`, payload `category=app`, `suggested_action=refuse`**만 사용자 오류다. 유효한 `job_id`와 양수 `generation`을 함께 저장한다. 수집기는 원본 `events`와 파생 `training_refusals`를 같은 트랜잭션에 기록하고 `event_id`로 중복을 제거한다. 작업·세대가 없는 사건은 원본에 보관하고 사용자 오류로 노출하지 않는다. 단순 FAILED나 app 라벨만으로 사용자가 원인이라고 추정하지 않는다.
+
+`data.v_ui_incident_events`는 fault/recovery 사건과 작업·체크포인트 흐름을 제공한다. 원인은 user/platform/injected/unknown으로 구분하며 미확정 사건도 Admin에 남긴다. 수동 주입은 `manual:<injection_id>`로 구분한다. Backend 계정은 이 뷰만 SELECT할 수 있고 원본 events 접근 권한은 추가하지 않는다.
+
+**배포 순서: DB 016 → Data collector → Backend → Frontend.** 기존 015까지 적용된 DB에서 소유자 `data_app`으로 `db/016_ui_incident_events.sql`을 실행한다. 016은 재실행 가능하며 기존 원본의 app/refuse 기록을 backfill한다. 이전 수집기가 원본만 저장해도 뷰는 같은 조건으로 해석하므로 전환 중 누락을 방지한다. DB 마이그레이션은 이미지 배포만으로 자동 실행되지 않는다.
+
+Backend `/api/jobs/{id}/incidents`는 작업 ID + user 원인으로 강제 제한한다. Training의 **오른쪽 타임라인**은 이 API만 사용하며 일반 실행·인프라·복구 사건은 표시하지 않는다. `/api/admin/incidents`는 전체 장애·복구, 작업 ID/원인/복구 ID 필터와 커서 페이지네이션을 제공한다. 선택한 작업의 전체 세대 흐름은 `includeLifecycle=true&jobId=...`로 읽는다. 노드·시간만으로 서로 다른 작업을 엮지 않는다. DB 미설정·조회 실패는 오류로 반환하며 목업을 대신 표시하지 않는다. 화면 경로 분리는 별도 관리자 인증 기능을 추가하지 않는다.
+
+컨테이너 등 **폐기 가능한 전용 DB**로도 테스트할 수 있다. 아래 옵션은 data 스키마를 초기화하므로 운영 DB에는 사용하지 않는다.
+
+```sh
+COLLECTOR_TEST_PG_DSN='host=127.0.0.1 port=59246 dbname=gpuf_data' python -m pytest -q
+```
