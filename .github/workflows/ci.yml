@@ -113,7 +113,9 @@ jobs:
             test: python -m pytest -q          # 수집기 envelope.parse로 형식 호환도 확인
           - name: trainer
             install: python --version          # 기본 train.py 순수 함수만 (torch 불필요)
-            test: python -m unittest -v test_train.py
+            test: |
+              python -m unittest -v test_train.py
+              python -m unittest discover -s presets/visdrone -p 'test_*.py'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -162,7 +164,7 @@ jobs:
           - name: trainer
             check: |
               # 학습 환경만: torch · transformers가 있고 train.py는 이미지에 없다 (사용자 업로드, /data/code/train.py)
-              docker run --rm "$LOCAL" python -c "import torch, transformers, safetensors, sentencepiece, tokenizers; print(torch.__version__, transformers.__version__)"
+              docker run --rm "$LOCAL" python -c "import torch, torchvision, ultralytics, cv2, transformers, safetensors, sentencepiece, tokenizers; print(torch.__version__, transformers.__version__, ultralytics.__version__)"
               # QLoRA (GPU-160): CUDA 없는 러너라 bitsandbytes는 import · 버전만, peft · accelerate는 transformers와 함께 불러지는지
               docker run --rm "$LOCAL" python -c "import bitsandbytes, peft, accelerate; from transformers import BitsAndBytesConfig; from peft import LoraConfig, get_peft_model; print(bitsandbytes.__version__, peft.__version__, accelerate.__version__)"
               test "$(docker run --rm "$LOCAL" id -u)" = "1000"

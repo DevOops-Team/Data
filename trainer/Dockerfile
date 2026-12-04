@@ -18,6 +18,9 @@ RUN pip install "transformers==4.48.3" "safetensors==0.4.5" "sentencepiece==0.2.
 # 셋 다 torch 2.5.1 · transformers 4.46.3과 같은 시기 버전으로 고정(4.48.3으로 올린 뒤에도 그대로: peft 0.13.2는 transformers 상한이 없다).
 # 기존 train.py(Full · fit())는 이 패키지를 안 쓴다
 RUN pip install "bitsandbytes==0.45.0" "peft==0.13.2" "accelerate==1.1.1"
+# GPU-337: YOLO26 detection preset. torchvision matches torch 2.5.1.
+RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 && rm -rf /var/lib/apt/lists/*
+RUN pip install "ultralytics==8.4.226" "torchvision==0.20.1" "numpy==1.26.4" "opencv-python==4.11.0.86"
 # devoops_ckpt가 rank마다 :8000/metrics로 학습 지표를 연다 (GPU-96, Monitoring docs/training-metrics.md)
 EXPOSE 8000
 
