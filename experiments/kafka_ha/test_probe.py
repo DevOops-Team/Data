@@ -58,3 +58,31 @@ def test_real_topic_is_refused():
         assert "ha." in str(e.code)
     else:
         raise AssertionError("실제 토픽 발행은 거부해야 함")
+
+
+def test_create_topic_keeps_admin_client_until_response(monkeypatch):
+    """AdminClient가 응답 전에 정리되면 실제 라이브러리는 _DESTROY를 낸다 (12/4 시험)."""
+    import sys
+    import types
+    import weakref
+
+    clients = []
+
+    class Future:
+        def result(self, timeout):
+            assert clients[0]() is not None, "AdminClient가 응답 전에 정리됨"
+
+    class AdminClient:
+        def __init__(self, conf):
+            clients.append(weakref.ref(self))
+
+        def create_topics(self, topics):
+            return {"ha.probe": Future()}
+
+    admin = types.ModuleType("confluent_kafka.admin")
+    admin.AdminClient, admin.NewTopic = AdminClient, lambda *a, **k: None
+    root = types.ModuleType("confluent_kafka")
+    root.KafkaError = root.KafkaException = Exception
+    monkeypatch.setitem(sys.modules, "confluent_kafka", root)
+    monkeypatch.setitem(sys.modules, "confluent_kafka.admin", admin)
+    probe.create_topic("unused:9092", "ha.probe")

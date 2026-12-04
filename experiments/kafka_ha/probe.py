@@ -107,8 +107,10 @@ def create_topic(bootstrap: str, topic: str) -> None:
     from confluent_kafka.admin import AdminClient, NewTopic
     new = NewTopic(topic, num_partitions=PARTITIONS, replication_factor=REPLICAS,
                    config={"min.insync.replicas": "2", "retention.ms": "86400000"})
+    # 응답이 올 때까지 AdminClient를 변수에 잡아 둔다. 바로 이어 쓰면 먼저 정리돼 _DESTROY로 실패한다
+    admin = AdminClient({"bootstrap.servers": bootstrap})
     try:
-        AdminClient({"bootstrap.servers": bootstrap}).create_topics([new])[topic].result(30)
+        admin.create_topics([new])[topic].result(30)
     except KafkaException as e:
         if e.args[0].code() != KafkaError.TOPIC_ALREADY_EXISTS:
             raise
