@@ -60,6 +60,21 @@ python experiments/submit_job.py --model-dir ~/models/gpt2 --name e2e-fault-2 --
 | `submit_job.py --exp-id`로 제출 | `experiment.started`가 없어 실험 행이 없음 → 수집기는 `job_runs.exp_id`를 비워 둠. 측정 때 `--create-exp`가 실험 행을 만들고, 제출 사건의 `exp_id`로 세대 1 · 2 줄을 모두 채움 (`linked_job_runs`에 개수) |
 | `exp_id` 없이 제출 | 측정 때 `--jobs ID,...` 또는 `--since` · `--until`로 고름 |
 
+## Kafka 브로커 장애 시험 — `kafka_ha/probe.py` (GPU-348)
+
+브로커 VM 1대를 강제로 끄고(Proxmox Stop) 나머지 2대의 승계와 사건 유실을 잰다. 시험 사건은 전용 토픽 `ha.probe`(복제 3 · min.insync 2)에만 넣는다. 시나리오 · 절차: Confluence 「Kafka 브로커 장애복구」.
+
+```bash
+pip install "confluent-kafka>=2.6,<3"
+python experiments/kafka_ha/probe.py run --create-topic --duration 600 --out run1   # 도는 동안 VM 정지 → 5분 → 기동
+python experiments/kafka_ha/probe.py report --out run1 --broker 1 --stopped-at <정지 시각> --started-at <기동 시각>
+python experiments/kafka_ha/probe.py events --since <시작> --until <끝> > missing.sql   # DB에서 실행해 0줄이면 실제 사건 유실 없음
+```
+
+- `lost_acked`: 브로커가 받았다고 답했는데 다시 읽히지 않은 순번 (합격 = 비어 있음, 있으면 종료 코드 1)
+- `write_gap_s` · `takeover_s` · `isr_restored_s`: 파티션별 발행 중단 · 승계 · ISR 3 복귀 (초)
+- 컨트롤러 리더는 브로커 JMX 지표(:7071)로 본다. 클라이언트 메타데이터의 `controller_id`는 KRaft에서 임의의 브로커다
+
 ## 실험 표
 
 변수: 정책(`ours` · `naive` 자동 재시작만 · `hyperpod` 흉내 · `manual`), 장애 종류(필수: 노드 하드웨어 `xid79` · 소프트웨어 오류 `sw_error` · 스팟 회수 `spot`, 목표: AZ 장애 `az` · 스트래글러 `straggler`), 예비 GPU on/off, 저장 주기.
