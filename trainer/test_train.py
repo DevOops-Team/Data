@@ -297,6 +297,30 @@ class MetricsExport(unittest.TestCase):
         self.assertIn('train_data_wait_seconds_bucket{generation="1",job_id="3f9a1c2e",le="0.01",phase="steady",rank="0"} 0.0', body)
         self.assertIn('train_data_wait_seconds_bucket{generation="1",job_id="3f9a1c2e",le="0.025",phase="steady",rank="0"} 1.0', body)
 
+class CheckpointArtifacts(unittest.TestCase):
+    def test_artifacts_exist_before_done_and_only_rank_zero_writes(self):
+        import types
+        from unittest.mock import patch
+        fake_dist = types.ModuleType('torch.distributed')
+        fake_dist.barrier = lambda: None
+        fake_torch = types.ModuleType('torch')
+        fake_torch.distributed = fake_dist
+        with tempfile.TemporaryDirectory() as directory:
+            def artifacts(model, path, step, total):
+                self.assertFalse(os.path.exists(path + '.done'))
+                self.assertEqual((step, total), (2, 2))
+                with open(os.path.join(path, 'comparison.json'), 'w') as stream:
+                    stream.write('{}')
+            with patch.dict(sys.modules, {'torch': fake_torch, 'torch.distributed': fake_dist}), patch.object(ckpt, 'save_ddp'):
+                ckpt.save_checkpoint('ddp', 2, object(), object(), 'hash', 0, directory,
+                                     artifacts=artifacts, total=2)
+            self.assertTrue(os.path.exists(os.path.join(directory, 'step-00000002', 'comparison.json')))
+            self.assertTrue(os.path.exists(os.path.join(directory, 'step-00000002.done')))
+            with patch.dict(sys.modules, {'torch': fake_torch, 'torch.distributed': fake_dist}), patch.object(ckpt, 'save_ddp'):
+                ckpt.save_checkpoint('ddp', 3, object(), object(), 'hash', 1, directory,
+                                     artifacts=artifacts, total=3)
+            self.assertFalse(os.path.exists(os.path.join(directory, 'step-00000003', 'comparison.json')))
+
 
 if __name__ == "__main__":
     unittest.main()

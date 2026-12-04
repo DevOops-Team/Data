@@ -486,7 +486,7 @@ def save_ddp(step, model, optimizer, cfg_hash, step_dir, rank, keys=None):
     torch.save(state, os.path.join(step_dir, "checkpoint.pt"))
 
 
-def save_checkpoint(mode, step, model, optimizer, cfg_hash, rank, ckpt_dir, keys=None) -> float:
+def save_checkpoint(mode, step, model, optimizer, cfg_hash, rank, ckpt_dir, keys=None, *, artifacts=None, total=0) -> float:
     """CKPT_DIR/step-N/에 쓰고 .done을 마지막에 남긴다. 걸린 초를 돌려준다."""
     import torch.distributed as dist
 
@@ -497,7 +497,9 @@ def save_checkpoint(mode, step, model, optimizer, cfg_hash, rank, ckpt_dir, keys
         save_fsdp(step, model, optimizer, cfg_hash, step_dir, keys)
     else:
         save_ddp(step, model, optimizer, cfg_hash, step_dir, rank, keys)
-    dist.barrier()  # 모든 조각이 다 쓰인 뒤에만 .done
+    if rank == 0 and artifacts is not None:
+        artifacts(model, step_dir, step, total)
+    dist.barrier()  # 모든 조각과 시연 결과가 다 쓰인 뒤에만 .done
     with open(step_dir + ".done", "wb"):
         pass
     return time.perf_counter() - start
@@ -530,7 +532,7 @@ class Session:
     def __init__(self, *, mode: str, total_steps: int, cfg_hash: str = "", policy: CheckpointPolicy | None = None,
                  warmup_steps: int = 0, ckpt_dir: str | None = None, progress_file: str | None = None,
                  generation: int | None = None, metrics_port: int | None = None, profile_every: int | None = None,
-                 model_keys=None, env=None):
+                 model_keys=None, env=None, checkpoint_artifacts=None):
         import torch.distributed as dist
 
         env = os.environ if env is None else env
@@ -539,6 +541,7 @@ class Session:
         self.mode, self.total, self.cfg_hash, self.policy = mode, total_steps, cfg_hash, policy
         # 저장 · 재개할 모델 키 (None = 전부). QLoRA는 학습하는 어댑터 이름만 → 체크포인트에 4bit 기본 가중치가 안 들어간다
         self.model_keys = None if model_keys is None else frozenset(model_keys)
+        self.checkpoint_artifacts = checkpoint_artifacts
         self.warmup_steps = warmup_steps
         self.rank, self.world = dist.get_rank(), dist.get_world_size()
         self.ckpt_dir = ckpt_dir or env["CKPT_DIR"]
@@ -656,7 +659,7 @@ class Session:
         """CKPT_DIR/step-N/에 저장하고 .done을 남긴다 (모든 rank). 걸린 초."""
         self.metrics.stage("checkpoint")                        # 저장 중 step이 안 오르는 걸 정체로 보지 않게
         took = save_checkpoint(self.mode, step, model, optimizer, self.cfg_hash, self.rank, self.ckpt_dir,
-                               self.model_keys)
+                               self.model_keys, artifacts=self.checkpoint_artifacts, total=self.total)
         self.metrics.checkpoint(step)
         self.metrics.stage("train")
         self.last_saved = step

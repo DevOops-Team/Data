@@ -1,0 +1,170 @@
+"""YOLO26n / VisDrone: full DDP, fixed validation examples, checkpoint comparison artifacts."""
+from __future__ import annotations
+import io
+import json
+import os
+from pathlib import Path
+import zipfile
+
+CLASSES = ['pedestrian', 'people', 'bicycle', 'car', 'van', 'truck', 'tricycle', 'awning-tricycle', 'bus', 'motor']
+
+
+def parse_annotations(text):
+    boxes, ignored = [], []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        x, y, w, h, score, cls, *_ = map(float, line.rstrip(',').split(','))
+        if w <= 0 or h <= 0:
+            continue
+        box = [x, y, x + w, y + h]
+        if score == 0 or not 1 <= cls <= 10:
+            ignored.append(box)
+        else:
+            boxes.append([int(cls) - 1, *box])
+    return boxes, ignored
+
+
+def select_examples(records):
+    ordered = sorted(records, key=lambda r: (len(r['boxes']), r['image']))
+    if len(ordered) < 5:
+        raise ValueError('at least five validation images are required')
+    return [ordered[(len(ordered) - 1) * i // 4] for i in range(5)]
+
+
+def overlap(a, b):
+    intersection = max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    area_a = max(0, a[2]-a[0]) * max(0, a[3]-a[1])
+    area_b = max(0, b[2]-b[0]) * max(0, b[3]-b[1])
+    return intersection / max(area_a + area_b - intersection, 1e-9), intersection / max(area_a, 1e-9)
+
+
+def match_counts(predictions, truth, ignored):
+    matched, fp = set(), 0
+    for cls, confidence, *box in sorted(predictions, key=lambda p: -p[1]):
+        if any(overlap(box, region)[1] > .5 for region in ignored):
+            continue
+        candidates = [(overlap(box, target[1:])[0], i) for i, target in enumerate(truth)
+                      if target[0] == cls and i not in matched]
+        best = max(candidates, default=(0, -1))
+        if best[0] >= .5:
+            matched.add(best[1])
+        else:
+            fp += 1
+    return {'tp': len(matched), 'fp': fp, 'fn': len(truth) - len(matched)}
+
+
+def records(root, split):
+    return [json.loads(line) for line in (root / 'data' / f'{split}.jsonl').read_text().splitlines() if line]
+
+
+def image_bytes(root, record):
+    with zipfile.ZipFile(root / 'data' / record['archive']) as archive:
+        return archive.read(record['image'])
+
+
+class DetectionDataset:
+    def __init__(self, root, size=640):
+        self.root, self.size = root, size
+        self.rows = records(root, 'train')
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, index):
+        import numpy as np
+        import torch
+        from PIL import Image
+        row = self.rows[index]
+        image = Image.open(io.BytesIO(image_bytes(self.root, row))).convert('RGB')
+        w, h = image.size
+        # Square resize is applied equally to inputs and labels; no downloaded augmentations.
+        pixels = np.array(image.resize((self.size, self.size))).copy()
+        targets = [[c, (x1+x2)/2/w, (y1+y2)/2/h, (x2-x1)/w, (y2-y1)/h]
+                   for c, x1, y1, x2, y2 in row['boxes']]
+        return torch.from_numpy(pixels).permute(2, 0, 1).float()/255, torch.tensor(targets, dtype=torch.float32).reshape(-1, 5)
+
+
+def collate(samples):
+    import torch
+    return {'img': torch.stack([s[0] for s in samples]),
+            'cls': torch.cat([s[1][:, :1] for s in samples]),
+            'bboxes': torch.cat([s[1][:, 1:] for s in samples]),
+            'batch_idx': torch.cat([torch.full((len(s[1]),), i) for i, s in enumerate(samples)])}
+
+
+def build_model(root):
+    from ultralytics import YOLO
+    from ultralytics.cfg import get_cfg
+    from ultralytics.nn.tasks import DetectionModel
+    from safetensors.torch import load_file
+    source = YOLO(str(root / 'model' / 'source.pt')).model
+    model = DetectionModel(source.yaml, nc=10, verbose=False)
+    model.load(source, verbose=False)  # restores pretrained classification branch widths before strict loading
+    model.load_state_dict(load_file(str(root / 'model' / 'initial.safetensors')))
+    model.args = get_cfg()
+    model.names = dict(enumerate(CLASSES))
+    return model
+
+
+def evaluate(model, root, destination, prefix=""):
+    import copy
+    from PIL import Image
+    from ultralytics import YOLO
+    destination.mkdir(parents=True, exist_ok=True)
+    predictor = YOLO(str(root / 'model' / 'source.pt'))
+    predictor.model = copy.deepcopy(model).float().eval()
+    rows = json.loads((root / 'model' / 'examples.json').read_text())
+    output = []
+    for i, row in enumerate(rows, 1):
+        image = Image.open(io.BytesIO(image_bytes(root, row))).convert('RGB')
+        result = predictor.predict(image, imgsz=640, conf=.25, iou=.7, max_det=1000, verbose=False, device=str(next(model.parameters()).device))[0]
+        predictions = [[int(c), float(s), *box] for box, c, s in zip(result.boxes.xyxy.cpu().tolist(), result.boxes.cls.cpu().tolist(), result.boxes.conf.cpu().tolist())]
+        counts = match_counts(predictions, row['boxes'], row['ignored'])
+        result.save(filename=str(destination / f'{prefix}{i:02d}.jpg'))
+        output.append({'image': row['image'], **counts})
+    totals = {k: sum(row[k] for row in output) for k in ('tp', 'fp', 'fn')}
+    totals['false_discovery_rate'] = totals['fp'] / max(totals['tp'] + totals['fp'], 1)
+    totals['recall'] = totals['tp'] / max(totals['tp'] + totals['fn'], 1)
+    report = {'examples': output, 'totals': totals, 'confidence': .25, 'match_iou': .5,
+              'scope': 'five preselected validation images; not full validation mAP',
+              'ignore_rule': 'predictions with >50% area in ignored/other regions are excluded'}
+    (destination / f'{prefix}metrics.json').write_text(json.dumps(report, indent=2))
+    return report
+
+
+def main():
+    import shutil
+    import torch
+    import devoops_ckpt as ckpt
+    root = Path(os.environ.get('DATA_DIR', '/data'))
+    cfg, digest = ckpt.load_config()
+    if cfg.training_mode != 'ddp' or cfg.finetune.method != 'full':
+        raise ValueError('YOLO preset requires full DDP')
+    torch.manual_seed(cfg.seed)
+    model = build_model(root)
+    baseline = root / 'yolo-baseline'
+    if int(os.environ.get('RANK', '0')) == 0:
+        evaluate(model, root, baseline)
+
+    def artifacts(wrapped, path, step, total):
+        if step != total:
+            return
+        original = wrapped.module
+        after = evaluate(original, root, Path(path), prefix='yolo-after-')
+        for file in baseline.iterdir():
+            shutil.copyfile(file, Path(path) / f'yolo-before-{file.name}')
+        before = json.loads((baseline / 'metrics.json').read_text())
+        (Path(path) / 'yolo-comparison.json').write_text(json.dumps({'before': before, 'after': after}, indent=2))
+
+    def loss_fn(wrapped, batch):
+        loss, _ = wrapped(batch)
+        return loss.sum()
+
+    ckpt.fit(model=model, dataset=lambda: DetectionDataset(root), loss_fn=loss_fn, collate_fn=collate,
+             optimizer=lambda params: torch.optim.AdamW(params, lr=cfg.learning_rate, weight_decay=.0005),
+             config=(cfg, digest), checkpoint_artifacts=artifacts)
+
+
+if __name__ == '__main__':
+    main()
