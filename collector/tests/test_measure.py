@@ -386,3 +386,70 @@ def test_grafana_can_read_phases(pg_dsn, scenario):
     _phase_events(scenario)
     with psycopg.connect(pg_dsn["grafana"]) as g:                             # events 권한 없이 뷰만 읽는 계정
         assert float(g.execute("SELECT mttr_s FROM data.v_incident_phases").fetchone()[0]) == 240.0
+
+
+# ---- 주입 장애의 사건은 같은 작업의 다음 주입 전까지 (GPU-375, db/019) ----
+
+D = "2026-12-03T{}+09:00".format
+INC = ("SELECT start_source, detect_s, classify_s, recover_s, resumed_at, pods_ready_at, next_injected_at, job_id "
+       "FROM data.v_incidents ORDER BY injected_at, job_id")
+
+
+def _f(x):
+    return None if x is None else float(x)
+
+
+def _inject(conn, at, node, job):
+    from collector import injection
+    injection.add(conn.cursor(), at=injection.parse_at(f"2026-12-03 {at}"), node=node, kind="other", job_id=job)
+
+
+def _same_job_three_injections(conn):
+    """12/3 279792c7 세대 1: 첫 주입은 분류 뒤 HOLD(재개 없음), 둘째는 분류기 발행 없음, 셋째만 정상 복구."""
+    ckpt(conn, "R", 1, 100, D("17:00:00"))
+    event(conn, "job.progress", D("17:01:00"), job="R", gen=1, payload={"status": "RUNNING", "step": 120})
+    _inject(conn, "17:02:03", "n1", "R")
+    event(conn, "fault.detected", D("17:03:00"), job="R", gen=1, node="n1", payload={"ts": D("17:02:50"), "dedup_key": "r1"})
+    _inject(conn, "17:21:16", "n1", "R")                                    # 분류기 발행 없음
+    _inject(conn, "17:42:33", "n2", "R")
+    event(conn, "fault.detected", D("17:46:50"), job="R", gen=1, node="n2", payload={"ts": D("17:46:40"), "dedup_key": "r3"})
+    event(conn, "job.submitted", D("17:48:00"), job="R", gen=2)
+    event(conn, "job.placed", D("17:48:30"), job="R", gen=2)
+    event(conn, "job.admitted", D("17:49:00"), job="R", gen=2)
+    event(conn, "job.resumed", D("17:50:00"), job="R", gen=2)
+    event(conn, "job.progress", D("17:51:24"), job="R", gen=2, payload={"status": "RUNNING", "step": 101})
+
+
+def test_earlier_injection_does_not_take_next_injections_events(conn):
+    """상한이 없을 땐 첫째가 셋째의 재개를 가져가 MTTR이 생기고(12/3 manual:32 2,961초), 둘째가 셋째의 분류를 가져갔다(manual:33 1,534초)."""
+    _same_job_three_injections(conn)
+    rows = conn.execute(INC).fetchall()
+    assert [r[0] for r in rows] == ["manual"] * 3                            # 자연 장애 행 없음
+    first, second, third = rows
+    assert (_f(first[2]), first[3], first[4], first[5]) == (57.0, None, None, None)   # HOLD: 재개 · Pod 준비 없음
+    assert first[6] == datetime.fromisoformat(D("17:21:16"))
+    assert (second[1], second[2], second[3]) == (None, None, None)          # 발행 없음: MTTD 비어 있음
+    assert second[6] == datetime.fromisoformat(D("17:42:33"))
+    assert (_f(third[2]), _f(third[3]), third[6]) == (257.0, 274.0, None)   # 마지막 주입은 상한 없음 (MTTR 531)
+
+
+def test_phases_of_earlier_injection_stop_at_next_injection(conn):
+    _same_job_three_injections(conn)
+    rows = conn.execute("SELECT submitted_at, placed_at, admitted_at, mttr_s FROM data.v_incident_phases "
+                        "ORDER BY injected_at").fetchall()
+    assert rows[0] == (None, None, None, None) and rows[1] == (None, None, None, None)
+    assert rows[2][0] == datetime.fromisoformat(D("17:48:00")) and _f(rows[2][3]) == 531.0   # 257 + 274
+
+
+def test_simultaneous_injections_of_other_jobs_do_not_bound_each_other(conn):
+    """클러스터 장애 동시 주입 (12/7 manual:49~51): 작업마다 하나씩. 다른 작업의 주입은 상한이 아니다."""
+    for job, node in (("X", "nx"), ("Y", "ny")):
+        ckpt(conn, job, 1, 100, D("02:00:00"))
+        _inject(conn, "02:31:36", node, job)
+        event(conn, "fault.detected", D("02:33:00"), job=job, gen=1, node=node, payload={"ts": D("02:32:50"), "dedup_key": job})
+        event(conn, "job.resumed", D("02:35:00"), job=job, gen=2)
+        event(conn, "job.progress", D("02:36:00"), job=job, gen=2, payload={"status": "RUNNING", "step": 101})
+    _inject(conn, "02:32:00", "nz", "Z")                                    # 다른 작업, X · Y 분류보다 먼저
+    rows = conn.execute(INC).fetchall()
+    assert [(r[7], _f(r[2]), _f(r[3]), r[6]) for r in rows] == [
+        ("X", 84.0, 180.0, None), ("Y", 84.0, 180.0, None), ("Z", None, None, None)]
