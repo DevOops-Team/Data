@@ -259,7 +259,36 @@ class MetricsHelpers(unittest.TestCase):
     def test_metrics_off_is_a_no_op(self):
         m = ckpt.Metrics({"job_id": "j", "generation": "1", "rank": "0"}, port=0)
         self.assertFalse(m.on)
-        m.stage("train"); m.step(1, 2.0, 0.5, 0.01, "warmup"); m.checkpoint(1); m.kernels([])  # noqa: E702
+        m.stage("train"); m.step(1, 2.0, 0.5, 0.01, "warmup", loss_avg=2.0); m.checkpoint(1); m.kernels([])  # noqa: E702
+
+
+class LossAverageTest(unittest.TestCase):
+    """GPU-367: 화면 그래프용 최근 N step loss 이동평균 (단일 step loss는 배치마다 크게 튄다)."""
+
+    def test_mean_of_steps_seen_until_window_fills(self):
+        avg = ckpt.LossAverage(3)
+        self.assertEqual(avg.add(10.0), 10.0)
+        self.assertEqual(avg.add(12.0), 11.0)
+        self.assertEqual(avg.add(14.0), 12.0)
+
+    def test_oldest_step_leaves_the_window(self):
+        avg = ckpt.LossAverage(3)
+        for v in (10.0, 12.0, 14.0):
+            avg.add(v)
+        self.assertEqual(avg.add(20.0), (12.0 + 14.0 + 20.0) / 3)
+
+    def test_non_finite_loss_is_skipped(self):
+        avg = ckpt.LossAverage(3)
+        avg.add(10.0)
+        self.assertEqual(avg.add(float("nan")), 10.0)
+        self.assertEqual(avg.add(float("inf")), 10.0)
+
+    def test_nothing_seen_is_none(self):
+        avg = ckpt.LossAverage(3)
+        self.assertIsNone(avg.add(float("nan")))
+
+    def test_default_window_is_100_steps(self):
+        self.assertEqual(ckpt.LOSS_AVG_STEPS, 100)
 
 
 try:
@@ -280,7 +309,7 @@ class MetricsExport(unittest.TestCase):
             port = s.getsockname()[1]
         m = ckpt.Metrics({"job_id": "3f9a1c2e", "generation": "1", "rank": "0"}, port=port)
         m.stage("checkpoint")
-        m.step(5, 2.5, 0.8, 0.02, "steady")
+        m.step(5, 2.5, 0.8, 0.02, "steady", loss_avg=2.25)
         m.checkpoint(5)
 
         class E:
@@ -289,8 +318,9 @@ class MetricsExport(unittest.TestCase):
         body = urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5).read().decode()
         for name in ("train_step_seconds_bucket", "train_data_wait_seconds_bucket", "train_rank_compute_seconds",
                      "train_rank_comm_seconds", "train_current_step", "train_loss", "train_stage",
-                     "train_last_checkpoint_step"):
+                     "train_last_checkpoint_step", "train_loss_avg"):
             self.assertIn(name, body)
+        self.assertIn('train_loss_avg{generation="1",job_id="3f9a1c2e",rank="0"} 2.25', body)
         self.assertIn('train_stage{generation="1",job_id="3f9a1c2e",rank="0",stage="checkpoint"} 1.0', body)
         self.assertIn('train_step_seconds_bucket{generation="1",job_id="3f9a1c2e",le="1.0",phase="steady",rank="0"} 1.0', body)
         # 데이터 대기는 ms 단위 칸 (WAIT_BUCKETS): 0.02초 → 0.01 칸엔 없고 0.025 칸부터 들어감

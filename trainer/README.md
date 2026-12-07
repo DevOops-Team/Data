@@ -77,7 +77,7 @@ gradient accumulation · 옵티마이저 여러 개처럼 `fit()`이 못 하는 
 - 재개: ckpt-init이 승인본을 `/ckpt/step-N/`에 받고 `/ckpt/resume.json`을 남기면 그 step의 모델 · 옵티마이저(Adam 모멘트)를 불러와
   step N 다음부터 같은 데이터 순서로 이어 간다 (GPU-119). 옵티마이저는 `state`만 저장하고 `param_groups`(lr · betas 등)는 코드 · 스케줄이 정한다
 - 학습 지표 (GPU-96): 모든 rank가 `:8000/metrics`(env `METRICS_PORT`, 0이면 끔)로 8개를 연다 — 이름 · 라벨 · 버킷은 Monitoring 레포 `docs/training-metrics.md`.
-  `train_step_seconds`(저장 전까지) · `train_data_wait_seconds` · `train_current_step` · `train_loss`(전체 rank 평균) · `train_stage` · `train_last_checkpoint_step`,
+  `train_step_seconds`(저장 전까지) · `train_data_wait_seconds` · `train_current_step` · `train_loss`(전체 rank 평균) · `train_loss_avg`(최근 100 step 이동평균, 학습 화면 그래프) · `train_stage` · `train_last_checkpoint_step`,
   `train_rank_compute_seconds` · `train_rank_comm_seconds`는 `PROFILE_EVERY`(기본 25) step마다 1 step만 torch.profiler로 (GPU에서만). JobSet: trainer `containerPort: 8000` + Pod `prometheus.io/*` 어노테이션
 - 실패 기록 (GPU-188): `with Session` 안에서 예외로 끝나면 진행률에 `FAILED` + 이유 한 줄 → `v_job_status.progress_error`. 펜싱 STOP은 실패로 안 남김 — 어느 rank든 STOP을 받으면 모든 rank가 같은 step에서 멈추고 진행률 `STOPPED` (GPU-244). 종료 코드 75는 없앰 (ADR-43, 종료 코드 1은 뜻 없음)
 
