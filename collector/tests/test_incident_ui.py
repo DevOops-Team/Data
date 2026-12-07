@@ -62,3 +62,15 @@ def test_non_object_raw_does_not_poison_a_refusal_batch(conn, collector_conn):
     run(collector_conn, [msg('fault.detected', topic='gpu.fault', job_id='J', generation=1,
         payload={'category':'app','suggested_action':'refuse','raw':'invalid raw','reason':'reduce batch'})])
     assert conn.execute('SELECT message FROM data.training_refusals').fetchone()[0] == 'reduce batch'
+
+
+def test_recovery_action_and_execution_state_are_separate_and_readable(pg_dsn, conn):
+    import psycopg
+    event(conn, 'recovery.decided', T('01:00'), job='J', gen=2,
+          payload={'action': 'FENCE_AND_EVACUATE', 'state': 'RECOVERED', 'stage': 'RESUMING'})
+    event(conn, 'recovery.decided', T('02:00'), job='J', gen=2,
+          payload={'action': 'RETRY_GROUP', 'state': 'IGNORED'})
+    event(conn, 'recovery.decided', T('03:00'), job='J', gen=2, payload={})
+    with psycopg.connect(pg_dsn['backend'], autocommit=True) as reader:
+        rows = reader.execute('SELECT recovery_action,recovery_state FROM data.v_ui_incident_events ORDER BY occurred_at').fetchall()
+    assert rows == [('FENCE_AND_EVACUATE', 'RECOVERED'), ('RETRY_GROUP', 'IGNORED'), ('', '')]
