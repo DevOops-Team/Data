@@ -74,3 +74,16 @@ def test_recovery_action_and_execution_state_are_separate_and_readable(pg_dsn, c
     with psycopg.connect(pg_dsn['backend'], autocommit=True) as reader:
         rows = reader.execute('SELECT recovery_action,recovery_state FROM data.v_ui_incident_events ORDER BY occurred_at').fetchall()
     assert rows == [('FENCE_AND_EVACUATE', 'RECOVERED'), ('RETRY_GROUP', 'IGNORED'), ('', '')]
+
+
+def test_explicit_incident_links_are_exposed_without_assigning_job_or_generation(pg_dsn, conn):
+    import psycopg
+    event(conn, 'fault.detected', T('01:00'), job=None, gen=None,
+          payload={'dedup_key': 'eks-a/node-a/spot'})
+    event(conn, 'recovery.held', T('02:00'), job=None, gen=None,
+          payload={'source_event_id': 'fault-a', 'fault_event_id': 'fault-a',
+                   'recovery_id': 'fault-a', 'dedup_key': 'eks-a/node-a/spot', 'state': 'HOLD'})
+    with psycopg.connect(pg_dsn['backend'], autocommit=True) as reader:
+        rows = reader.execute('SELECT job_id,generation,source_event_id,fault_event_id,dedup_key FROM data.v_ui_incident_events ORDER BY occurred_at').fetchall()
+    assert rows == [(None, None, '', '', 'eks-a/node-a/spot'),
+                    (None, None, 'fault-a', 'fault-a', 'eks-a/node-a/spot')]
