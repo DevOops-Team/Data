@@ -237,6 +237,7 @@ STEP_BUCKETS = (0.25, 0.5, 0.75, 1, 1.5, 2, 3, 5, 7.5, 10, 15, 20, 30, 60)
 WAIT_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10)
 
 
+LOSS_AVG_STEPS = 100  # 화면 그래프용 loss 이동평균 창 (GPU-367)
 PROFILE_EVERY = 25  # N step마다 1 step만 프로파일 (규약 3-1절, 실측 뒤 조정)
 
 
@@ -288,6 +289,7 @@ class Metrics:
         self.comm = Gauge("train_rank_comm_seconds", "프로파일된 step의 NCCL 커널 시간 합", base, registry=r)
         self.current_step = Gauge("train_current_step", "완료한 global step", base, registry=r)
         self.loss = Gauge("train_loss", "마지막 step loss (전체 rank 평균)", base, registry=r)
+        self.loss_avg = Gauge("train_loss_avg", f"최근 {LOSS_AVG_STEPS} step loss 이동평균 (GPU-367)", base, registry=r)
         self.stage_g = Gauge("train_stage", "현재 단계 (해당 단계만 1)", base + ["stage"], registry=r)
         self.last_ckpt = Gauge("train_last_checkpoint_step", "마지막으로 .done을 만든 step", base, registry=r)
         start_http_server(port, registry=r)
@@ -298,12 +300,15 @@ class Metrics:
             for s in STAGES:
                 self.stage_g.labels(**self.labels, stage=s).set(1 if s == name else 0)
 
-    def step(self, step: int, loss: float, step_seconds: float, data_wait: float, phase: str) -> None:
+    def step(self, step: int, loss: float, step_seconds: float, data_wait: float, phase: str,
+             loss_avg: float | None = None) -> None:
         if self.on:
             self.step_seconds.labels(**self.labels, phase=phase).observe(step_seconds)
             self.data_wait.labels(**self.labels, phase=phase).observe(data_wait)
             self.current_step.labels(**self.labels).set(step)
             self.loss.labels(**self.labels).set(loss)
+            if loss_avg is not None:
+                self.loss_avg.labels(**self.labels).set(loss_avg)
 
     def checkpoint(self, step: int) -> None:
         if self.on:
@@ -314,6 +319,23 @@ class Metrics:
             comp, comm = split_kernel_seconds(events)
             self.compute.labels(**self.labels).set(comp)
             self.comm.labels(**self.labels).set(comm)
+
+
+class LossAverage:
+    """최근 n step loss의 단순 이동평균. 단일 step loss는 배치마다 크게 튀어서 화면 그래프는 이 값을 그린다 (GPU-367).
+
+    nan · inf step은 건너뛴다 (평균 전체가 nan이 되지 않게). 재개하면 창은 비어서 다시 시작한다.
+    """
+
+    def __init__(self, n: int = LOSS_AVG_STEPS):
+        from collections import deque
+
+        self._window: deque[float] = deque(maxlen=n)
+
+    def add(self, loss: float) -> float | None:
+        if math.isfinite(loss):
+            self._window.append(loss)
+        return sum(self._window) / len(self._window) if self._window else None
 
 
 def start_profiler(metrics: Metrics, every: int):
@@ -560,6 +582,7 @@ class Session:
         self._measure_until = 0
         self._mark: float | None = None
         self._prof = None
+        self._loss_avg = LossAverage()
         self.metrics.stage("init")
         self.progress.write(status="RUNNING", step=0, total_steps=total_steps, last_checkpoint_step=0)
         if self.every is not None:
@@ -623,8 +646,10 @@ class Session:
         else:
             loss_value = float(loss)
         values = {"step": step, "loss": loss_value}
+        loss_avg = self._loss_avg.add(loss_value)
         if self._mark is not None:
-            self.metrics.step(step, loss_value, step_seconds, data_wait or 0.0, phase_of(step, self.warmup_steps))
+            self.metrics.step(step, loss_value, step_seconds, data_wait or 0.0, phase_of(step, self.warmup_steps),
+                              loss_avg=loss_avg)
 
         # 저장 간격: 첫 step(CUDA 초기화 · 컴파일)을 뺀 warmup_measure_steps의 평균 step 시간 → Young/Daly τ를 step으로
         if step == self.start + 1:
