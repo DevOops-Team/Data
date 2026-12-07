@@ -72,6 +72,8 @@ def derive(cur: Cursor, e: Event) -> str | None:
         return "checkpoints"
     if t in JOB_TYPES:
         _job_run(cur, e)
+        # 학습 화면 타임라인 (GPU-368): 보여 줄 사건인지와 저장은 db/017의 data.job_timeline_add 한 곳에서 정한다
+        cur.execute("SELECT data.job_timeline_add(%s)", (e.event_id,))
         return "job_runs"
     if t == "job.progress":
         _job_progress(cur, e)
