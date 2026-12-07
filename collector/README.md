@@ -9,7 +9,7 @@ Kafka 토픽의 사건을 읽어 PostgreSQL `gpuf_data`의 `data` 스키마(`db/
 | 읽기 | 소비자 그룹 `data-collector`, 자동 커밋 끔, 최대 `BATCH_SIZE`개씩 |
 | 저장 | 모든 사건 → `events` (같은 `event_id`는 무시) |
 | 거부 | 형식 오류(JSON 아님 · 필수 필드 없음 · 시간대 없는 시각) → `event_rejects`에 원본 바이트 보관 |
-| 파생 | `experiment.*` → `experiments`, `checkpoint.approved` → `checkpoints`, `job.*` → `job_runs`, `job.progress` → `job_progress`(작업당 최신 1행, GPU-141) |
+| 파생 | `experiment.*` → `experiments`, `checkpoint.approved` → `checkpoints`, `job.*` → `job_runs`, `job.progress` → `job_progress`(작업당 최신 1행, GPU-141), 학습 화면 타임라인 항목 → `job_timeline`(GPU-368) |
 | 커밋 | DB 커밋 **뒤에** Kafka 오프셋 커밋 (최소 한 번 전달 + `event_id` 중복 제거 = 정확히 한 번 저장) |
 
 - 메시지마다 savepoint: 한 메시지가 DB 오류(값 범위 등)를 내면 그것만 `event_rejects`로 보내고 나머지는 계속 저장한다.
@@ -29,6 +29,17 @@ Kafka 토픽의 사건을 읽어 PostgreSQL `gpuf_data`의 `data` 스키마(`db/
 | `job.started` · `job.resumed` · `job.completed` · `job.failed` · `job.fenced` · `job.stopped` · `job.cancelled` | 봉투 `job_id`·`generation` | |
 | `job.progress` | 봉투 `job_id`·`generation` + `step` | `status`, `total_steps`, `loss`, `last_checkpoint_step`, `checkpoint_every_steps`, `step_seconds` (빠진 칸은 이전 값 유지, 더 새로운 세대·시각일 때만 덮어씀) |
 
+학습 화면 타임라인 (`db/017_job_timeline.sql`, GPU-368): 사용자에게 보여 줄 사건만 `job_timeline`에 넣고, 뷰 `data.v_job_timeline`이 학습 실패(`training_refusals`)와 합친다. 어떤 사건을 넣을지는 SQL 함수 `job_timeline_kind`(수집기 · 다시 채우기 공용) 한 곳에서 정한다.
+
+| kind | 원본 사건 |
+|---|---|
+| `started` | `job.started` (세대 1) |
+| `user_stopped` | `job.cancelled`, payload `reason=user` (`job.stopped`는 수동 삭제라 뺌) |
+| `restart_requested` | `job.submitted` 세대 2 이상, payload `restart_reason=user` (자동 복구 재제출 제외) |
+| `resumed` | `job.resumed` (사용자 다시 시작 · 자동 복구 모두). `from_step` = 그 시각까지 이전 세대에서 승인된 마지막 체크포인트 step |
+| `completed` | `job.completed` |
+| `failed` | `training_refusals` (사용자 코드 오류로 자동 복구 거절) |
+
 화면용 뷰 `data.v_job_status` (`db/003_job_progress.sql`): 작업마다 최신 세대 1행 + `state`(PENDING · RUNNING · COMPLETED · FAILED · FENCED · STOPPED) · `recovery_count` · 진행률 · 마지막 **승인** 체크포인트(`last_approved_step`). 학습 실패 이유 한 줄은 `progress_error` (`db/005_progress_error.sql`, GPU-188).
 
 ## 환경 변수
@@ -46,9 +57,9 @@ Kafka 토픽의 사건을 읽어 PostgreSQL `gpuf_data`의 `data` 스키마(`db/
 |---|---|---|
 | `data_collector` | `events` 읽기·추가, `event_rejects` 추가, `experiments`·`job_runs` 읽기·추가·수정, `checkpoints` 읽기·추가. 삭제·DDL·`results` 없음. `statement_timeout` 30s | 수집기 |
 | `postgres_exporter` | `pg_monitor` (통계 읽기만), 데이터 테이블 접근 없음, 연결 3개까지 | 모니터링 (ADR-18) |
-| `backend_ro` (`db/004_backend_role.sql`) | `v_job_status` · `job_runs` · `job_progress` · `checkpoints` 읽기만. `events` 등 사건 원본 · 쓰기 없음. `statement_timeout` 5s, 연결 10개까지 | Backend 화면 (GPU-141) |
+| `backend_ro` (`db/004_backend_role.sql`) | `v_job_status` · `job_runs` · `job_progress` · `checkpoints` · `v_job_timeline`(017) 읽기만. `events` 등 사건 원본 · 쓰기 없음. `statement_timeout` 5s, 연결 10개까지 | Backend 화면 (GPU-141) |
 
-적용 순서: `001_init.sql`(data_app) → `002_roles.sql`(postgres) → `003_job_progress.sql`(data_app) → `004_backend_role.sql`(postgres) → `\password backend_ro` → `005_progress_error.sql`(data_app) → `006_incidents_skip_restart.sql`(data_app, 사용자 다시 시작의 `job.resumed`를 `v_incidents` 복구 시각에서 뺌, GPU-234) → `007_incident_start.sql`(data_app, 수동 주입 기록 표 `data.injections` + 장애 시작 출처, GPU-239) → `008_recovery_held_view.sql`(data_app, HOLD 목록 뷰, GPU-252) → `009_incident_window.sql`(data_app, 감지 · 분류 사건을 장애 시작 뒤 15분 안으로, GPU-269) → `010_incident_resume.sql`(data_app, 복구 끝 = 새 세대가 승인본 다음 step을 실제로 진행한 첫 시각, `job.resumed`는 `pods_ready_at` 중간 단계로, GPU-283) → `011_incident_start_evidence.sql`(data_app, 주입 기록 없는 장애의 시작 = 신호 ts보다 이른 실패 증거 `job.failed` · `job.init_failed` · `job.progress` FAILED/STOPPED, `start_source = evidence` · 주입 장애의 추정 오차 `start_estimate_err_s`, GPU-316) → `012_incident_job_match.sql`(data_app, 주입 · 신호를 같은 노드 15분 창 또는 같은 작업 ID 30분 창으로 엮음 — 노드 없는 신호 · 15분 넘게 늦은 감지, GPU-321) → `013_incident_dedup.sql`(data_app, 자연 장애의 rank별 중복 신호를 같은 작업 · 세대 120초 안이면 한 장애로, GPU-339) → `014_incident_stall_start.sql`(data_app, 조용히 멈춘 장애의 시작 = 그 세대의 마지막 정상 진행 시각 — 마지막 정상 진행과 실패 증거(없으면 신호) 사이 공백이 90초를 넘고 신호 전 30분 안일 때. `fault_start_evidence()` 함수만 교체, GPU-340) → `015_incident_phases.sql`(data_app, 복구 구간별 시간 뷰 `v_incident_phases` — 분류 → 옛 세대 끝(`job.fenced`) → 새 세대 제출 → 배치 → 입장 → Pod Ready → 첫 step 간격, 더하면 MTTR. `v_incidents`는 그대로, GPU-267). 005 뒤에는 003을 다시 돌리지 않는다 (뷰 칸 수가 달라 교체 거부).
+적용 순서: `001_init.sql`(data_app) → `002_roles.sql`(postgres) → `003_job_progress.sql`(data_app) → `004_backend_role.sql`(postgres) → `\password backend_ro` → `005_progress_error.sql`(data_app) → `006_incidents_skip_restart.sql`(data_app, 사용자 다시 시작의 `job.resumed`를 `v_incidents` 복구 시각에서 뺌, GPU-234) → `007_incident_start.sql`(data_app, 수동 주입 기록 표 `data.injections` + 장애 시작 출처, GPU-239) → `008_recovery_held_view.sql`(data_app, HOLD 목록 뷰, GPU-252) → `009_incident_window.sql`(data_app, 감지 · 분류 사건을 장애 시작 뒤 15분 안으로, GPU-269) → `010_incident_resume.sql`(data_app, 복구 끝 = 새 세대가 승인본 다음 step을 실제로 진행한 첫 시각, `job.resumed`는 `pods_ready_at` 중간 단계로, GPU-283) → `011_incident_start_evidence.sql`(data_app, 주입 기록 없는 장애의 시작 = 신호 ts보다 이른 실패 증거 `job.failed` · `job.init_failed` · `job.progress` FAILED/STOPPED, `start_source = evidence` · 주입 장애의 추정 오차 `start_estimate_err_s`, GPU-316) → `012_incident_job_match.sql`(data_app, 주입 · 신호를 같은 노드 15분 창 또는 같은 작업 ID 30분 창으로 엮음 — 노드 없는 신호 · 15분 넘게 늦은 감지, GPU-321) → `013_incident_dedup.sql`(data_app, 자연 장애의 rank별 중복 신호를 같은 작업 · 세대 120초 안이면 한 장애로, GPU-339) → `014_incident_stall_start.sql`(data_app, 조용히 멈춘 장애의 시작 = 그 세대의 마지막 정상 진행 시각 — 마지막 정상 진행과 실패 증거(없으면 신호) 사이 공백이 90초를 넘고 신호 전 30분 안일 때. `fault_start_evidence()` 함수만 교체, GPU-340) → `015_incident_phases.sql`(data_app, 복구 구간별 시간 뷰 `v_incident_phases` — 분류 → 옛 세대 끝(`job.fenced`) → 새 세대 제출 → 배치 → 입장 → Pod Ready → 첫 step 간격, 더하면 MTTR. `v_incidents`는 그대로, GPU-267). → `016_ui_incident_events.sql`(data_app, UI용 장애 사건 · 사용자 거절 `training_refusals`, GPU-352) → `017_job_timeline.sql`(data_app, 학습 화면 타임라인 `job_timeline` + 뷰 `v_job_timeline`, 과거 기록 다시 채움, GPU-368). 005 뒤에는 003을 다시 돌리지 않는다 (뷰 칸 수가 달라 교체 거부).
 
 ### 장애 시작 시각 (측정, GPU-239)
 
