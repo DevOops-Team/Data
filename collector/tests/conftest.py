@@ -145,6 +145,10 @@ def pg_dsn():
     with psycopg.connect(f"{base} user=data_app", autocommit=True) as c:
         c.execute(sql022)
         c.execute(sql022)                                        # 다시 실행해도 안전한지
+    sql023 = (ROOT / "db" / "023_hold_contract_align.sql").read_text()
+    with psycopg.connect(f"{base} user=data_app", autocommit=True) as c:
+        c.execute(sql023)
+        c.execute(sql023)                                        # 다시 실행해도 안전한지
     yield {"owner": f"{base} user=data_app", "collector": f"{base} user=data_collector",
            "exporter": f"{base} user=postgres_exporter", "backend": f"{base} user=backend_ro",
            "grafana": f"{base} user=grafana_ro"}
