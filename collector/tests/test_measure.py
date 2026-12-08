@@ -80,6 +80,27 @@ def test_jobs_by_exp_id_or_time_range(scenario):
     assert measure.select_jobs(cur, "x", None, T("00:00"), T("30:00")) == ["J"]
 
 
+def test_step_seconds_estimated_from_progress_when_not_reported(conn):
+    """저장 간격을 고정한 잡은 진행 보고에 step_seconds가 없다 → 이어진 보고의 시각 차 ÷ step 차 중앙값 (GPU-371)."""
+    run_row(conn, "F", 1, T("00:00"), T("01:00"), T("20:00"), "fenced")
+    run_row(conn, "F", 2, T("20:30"), T("23:00"), T("40:00"), "completed")
+    ckpt(conn, "F", 1, 400, T("15:00"))
+    for step, at in ((200, "08:00"), (300, "10:00"), (400, "12:00"), (500, "14:00")):   # 100 step / 120초 = 1.2초
+        event(conn, "job.progress", T(at), job="F", gen=1, payload={"status": "RUNNING", "step": step})
+    event(conn, "fault.injected", T("19:00"), job="F", node="n1")
+    event(conn, "fault.detected", T("19:30"), job="F", node="n1", payload={"ts": T("19:10")})
+    event(conn, "job.resumed", T("23:00"), job="F", gen=2)
+    event(conn, "job.progress", T("23:00"), job="F", gen=2, payload={"status": "RUNNING", "step": 401})
+    r = measure.compute_job(conn.cursor(), "F")
+    assert r.lost_steps == 100
+    assert r.recompute_s == pytest.approx(120.0)
+    assert r.ettr == pytest.approx((2340 - 240 - 120) / 2340, abs=1e-4)
+
+
+def test_reported_step_seconds_wins_over_estimate(scenario):
+    assert measure.compute_job(scenario.cursor(), "J").recompute_s == pytest.approx(120.0)   # 보고값 1.2초 그대로
+
+
 def test_no_failure_job_has_full_ettr_and_no_incidents(conn):
     run_row(conn, "Q", 1, T("00:00"), T("00:30"), T("10:30"), "completed")
     r = measure.compute_job(conn.cursor(), "Q")
