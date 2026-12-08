@@ -40,7 +40,10 @@ trainer 이미지에 들어 있다 (/opt/train, PYTHONPATH). 안 써도 되지�
 
 규약 (라이브러리 없이 직접 할 때 — 체크포인트 규약 3 · 6 · 7절, JobSet 템플릿 7절)
   - 재개: CKPT_DIR/resume.json {"resume", "approved_step", "step_dir"}의 step 폴더를 불러와 다음 step부터
-  - 저장: CKPT_DIR/step-XXXXXXXX/에 모든 rank가 쓴 뒤 step-XXXXXXXX.done (빈 파일)을 마지막에
+  - 저장: CKPT_DIR/step-XXXXXXXX/에 모든 rank가 쓴 뒤 step-XXXXXXXX.done을 마지막에. 빈 파일이어도 되고,
+    이 라이브러리는 저장 시간 JSON {"save_ms", "save_blocking_ms", "async"}을 넣는다 (GPU-376, write_done)
+  - 비동기 저장(env CKPT_ASYNC_SAVE=1 또는 Session(async_save=True), 기본 끔): 쓰기는 뒤 스레드, .done은 모든 rank의
+    쓰기가 끝난 뒤에만. 다음 저장 · finish()는 이전 저장을 기다린다
   - 끝: 마지막 저장의 step-XXXXXXXX.approved가 생길 때까지 기다린 뒤 종료
   - 진행률(선택): rank 0이 PROGRESS_FILE에 JSON (step · total_steps · loss · status · error)
   - 중단: 어느 rank든 CKPT_DIR/STOP이 생기면 모든 rank가 같은 step에서 저장 없이 끝낸다 (진행률 STOPPED, 종료 코드 1).
@@ -53,6 +56,7 @@ trainer 이미지에 들어 있다 (/opt/train, PYTHONPATH). 안 써도 되지�
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -404,15 +408,14 @@ def pick_keys(state: dict, keys) -> dict:
     return {k: state[k] for k in sorted(keys)}
 
 
-def save_fsdp(step, model, optimizer, cfg_hash, step_dir, keys=None):
+def fsdp_state(step, model, optimizer, cfg_hash, keys=None) -> dict:
     # 모든 rank가 자기 조각을 쓴다. 모델 상태가 GPU마다 다르기 때문이다.
     # (torch 2.5.1의 get_state_dict는 조각이 0개인 rank가 있으면 실패해서 FSDP 자체 API를 쓴다)
-    import torch.distributed.checkpoint as dcp
     from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
     from torch.distributed.fsdp import StateDictType
 
     with FSDP.state_dict_type(model, StateDictType.SHARDED_STATE_DICT):
-        state = {
+        return {
             "model": pick_keys(model.state_dict(), keys),  # keys: 학습하는 파라미터만 (QLoRA 어댑터)
             # 옵티마이저는 Adam 모멘트(state)만. param_groups(lr · betas · weight_decay)는 코드 · 스케줄이 정하고,
             # 텐서 없는 목록이라 DCP가 저장 · 불러오기 때 키를 다르게 펼쳐 불러오기가 실패한다
@@ -420,7 +423,12 @@ def save_fsdp(step, model, optimizer, cfg_hash, step_dir, keys=None):
             "step": step,
             "config_sha256": cfg_hash,
         }
-    dcp.save(state, checkpoint_id=step_dir)
+
+
+def save_fsdp(step, model, optimizer, cfg_hash, step_dir, keys=None):
+    import torch.distributed.checkpoint as dcp
+
+    dcp.save(fsdp_state(step, model, optimizer, cfg_hash, keys), checkpoint_id=step_dir)
 
 
 def init_optimizer_state(optimizer) -> None:
@@ -499,17 +507,37 @@ def save_ddp(step, model, optimizer, cfg_hash, step_dir, rank, keys=None):
 
     if rank != 0:
         return
-    state = {
+    torch.save(ddp_state(step, model, optimizer, cfg_hash, keys), os.path.join(step_dir, "checkpoint.pt"))
+
+
+def ddp_state(step, model, optimizer, cfg_hash, keys=None) -> dict:
+    return {
         "model": pick_keys(model.module.state_dict(), keys),
         "optim": optimizer.state_dict(),
         "step": step,
         "config_sha256": cfg_hash,
     }
-    torch.save(state, os.path.join(step_dir, "checkpoint.pt"))
+
+
+def write_done(step_dir: str, save_seconds: float, blocking_seconds: float, async_save: bool) -> None:
+    """step-N.done을 남긴다 = 이 rank의 저장 끝 (사이드카가 이걸 보고 업로드 · 승인).
+
+    내용은 저장 시간 JSON (GPU-376). 사이드카 rank 0이 checkpoint.approved의 save_ms · save_blocking_ms로 보낸다.
+      save_ms           저장을 시작해서 모든 조각이 디스크에 다 쓰일 때까지 (동기 저장이면 학습 정지 시간과 같다)
+      save_blocking_ms  그중 학습이 멈춘 시간 (비동기면 이전 저장 대기 + state_dict · CPU 복사(staging)까지)
+    빈 .done(예전 trainer · ckpt-init 재개 표시)도 그대로 유효하다: 사이드카는 이름만 보고, 내용은 없으면 비운다.
+    임시 파일에 쓰고 rename해서 사이드카가 반쯤 쓴 내용을 읽지 않게 한다 (.done.<pid>.tmp는 사이드카가 안 본다).
+    """
+    body = {"save_ms": int(round(save_seconds * 1000)), "save_blocking_ms": int(round(blocking_seconds * 1000)),
+            "async": async_save}
+    tmp = f"{step_dir}.done.{os.getpid()}.tmp"      # 폴더를 같이 쓰는 rank(로컬 시험)끼리 겹치지 않게
+    with open(tmp, "w") as f:
+        json.dump(body, f)
+    os.replace(tmp, step_dir + ".done")
 
 
 def save_checkpoint(mode, step, model, optimizer, cfg_hash, rank, ckpt_dir, keys=None, *, artifacts=None, total=0) -> float:
-    """CKPT_DIR/step-N/에 쓰고 .done을 마지막에 남긴다. 걸린 초를 돌려준다."""
+    """CKPT_DIR/step-N/에 쓰고 .done을 마지막에 남긴다 (동기). 걸린 초를 돌려준다."""
     import torch.distributed as dist
 
     start = time.perf_counter()
@@ -522,9 +550,96 @@ def save_checkpoint(mode, step, model, optimizer, cfg_hash, rank, ckpt_dir, keys
     if rank == 0 and artifacts is not None:
         artifacts(model, step_dir, step, total)
     dist.barrier()  # 모든 조각과 시연 결과가 다 쓰인 뒤에만 .done
-    with open(step_dir + ".done", "wb"):
-        pass
-    return time.perf_counter() - start
+    took = time.perf_counter() - start
+    write_done(step_dir, took, took, async_save=False)
+    return took
+
+
+# ---------- 비동기 저장 (GPU-376) ----------
+# 동기 저장은 dcp.save → barrier까지 학습을 멈춘다 (12/8 2장 잡 84회: 1회 평균 약 5.7초, 100 step마다 → 학습 시간의 약 3.7%).
+# 비동기면 학습은 state_dict · CPU 복사(staging)까지만 멈추고, 파일 쓰기는 뒤 스레드에서 한다.
+# 순서 보장: .done은 저장 future가 모든 rank에서 끝난 뒤에만 (report()마다 모든 rank 완료 여부를 모음).
+#   다음 저장 · finish() · with 종료 때는 끝날 때까지 기다린다 (겹침 금지). STOP · 예외면 기다리되 .done은 안 쓴다.
+# 메모리: 이 rank의 모델 · 옵티마이저 조각 하나만큼 CPU 메모리를 더 쓴다 (저장이 끝나면 놓음).
+ASYNC_SAVE_ENV = "CKPT_ASYNC_SAVE"       # "1"이면 켬. 기본 끔 (EKS 시험 뒤 켠다)
+ASYNC_SAVE_TIMEOUT = 600.0               # 초. 저장 스레드 대기 · 저장용 gloo 그룹 timeout 상한
+
+
+def async_save_enabled(env) -> bool:
+    return str(env.get(ASYNC_SAVE_ENV, "0")).strip().lower() in ("1", "true", "yes", "on")
+
+
+def stage_to_cpu(obj):
+    """state_dict를 CPU로 복사한다 (staging). 텐서는 이미 CPU에 있어도 반드시 새로 복사한다:
+    torch의 기본 staging(.to("cpu"))은 CPU 텐서를 그대로 돌려줘서, 저장 스레드가 쓰는 동안 다음 step이 값을 바꿀 수 있다.
+    FSDP 조각(ShardedTensor) · DTensor도 torch.Tensor 하위라 .to(copy=True)가 로컬 조각만 복사한다 (통신 없음)."""
+    import torch
+
+    if isinstance(obj, dict):
+        return {k: stage_to_cpu(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return type(obj)(stage_to_cpu(v) for v in obj)
+    if isinstance(obj, torch.Tensor):
+        return obj.to(device="cpu", copy=True)
+    return copy.deepcopy(obj)
+
+
+@dataclass
+class PendingSave:
+    """진행 중인 비동기 저장 하나. done_at은 저장 스레드가 끝난 시각 (perf_counter)."""
+    step: int
+    step_dir: str
+    future: object
+    started: float
+    blocking: float = 0.0
+    done_at: float | None = None
+
+
+def cpu_group(dist):
+    """비동기 저장의 rank 간 조율(계획 · 메타데이터)에 쓸 CPU 그룹. dcp.async_save는 CPU 백엔드를 요구한다
+    (torch 2.5.1: 'A CPU backend must be enabled for async save'). 기본 그룹이 NCCL만이면 gloo 그룹을 따로 만든다
+    (모든 rank가 같이 불러야 한다 — 첫 저장 때 모든 rank가 같은 step에서 부른다)."""
+    from datetime import timedelta
+
+    world = dist.group.WORLD
+    if "cpu" in {getattr(d, "type", str(d)) for d in getattr(world, "_device_types", ())}:
+        return None                                       # 기본 그룹(gloo · cpu:gloo,cuda:nccl)을 그대로
+    return dist.new_group(backend="gloo", timeout=timedelta(seconds=ASYNC_SAVE_TIMEOUT))
+
+
+def start_async_save(mode, step, model, optimizer, cfg_hash, rank, ckpt_dir, keys=None, *, group=None,
+                     artifacts=None, total=0, started=None) -> PendingSave:
+    """state_dict를 CPU로 복사하고 쓰기는 뒤 스레드에 맡긴다. .done은 쓰지 않는다 (complete에서)."""
+    from concurrent.futures import Future, ThreadPoolExecutor
+
+    started = time.perf_counter() if started is None else started
+    step_dir = os.path.join(ckpt_dir, step_name(step))
+    os.makedirs(step_dir, exist_ok=True)
+    if mode == "fsdp":
+        import torch.distributed.checkpoint as dcp
+
+        staged = stage_to_cpu(fsdp_state(step, model, optimizer, cfg_hash, keys))
+        # 저장 형식은 동기 dcp.save와 같다 (같은 FileSystemWriter) → 불러오기 · 사이드카 그대로
+        future = dcp.async_save(staged, checkpoint_id=step_dir, process_group=group)
+    elif rank == 0:
+        import torch
+
+        staged = stage_to_cpu(ddp_state(step, model, optimizer, cfg_hash, keys))
+        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ckpt-save")
+        future = pool.submit(torch.save, staged, os.path.join(step_dir, "checkpoint.pt"))
+        future.add_done_callback(lambda _: pool.shutdown(wait=False))
+    else:                                                 # DDP: rank 0만 쓴다
+        future = Future()
+        future.set_result(None)
+    pending = PendingSave(step=step, step_dir=step_dir, future=future, started=started)
+
+    def _done(_):
+        pending.done_at = time.perf_counter()
+    future.add_done_callback(_done)
+    if rank == 0 and artifacts is not None:               # 시연 결과는 지금 모델로 (다음 step 전에)
+        artifacts(model, step_dir, step, total)
+    pending.blocking = time.perf_counter() - started
+    return pending
 
 
 def stop_requested(ckpt_dir: str) -> bool:
@@ -554,10 +669,15 @@ class Session:
     def __init__(self, *, mode: str, total_steps: int, cfg_hash: str = "", policy: CheckpointPolicy | None = None,
                  warmup_steps: int = 0, ckpt_dir: str | None = None, progress_file: str | None = None,
                  generation: int | None = None, metrics_port: int | None = None, profile_every: int | None = None,
-                 model_keys=None, env=None, checkpoint_artifacts=None):
+                 model_keys=None, env=None, checkpoint_artifacts=None, async_save: bool | None = None):
         import torch.distributed as dist
 
         env = os.environ if env is None else env
+        # 비동기 저장 (GPU-376). None이면 env CKPT_ASYNC_SAVE (기본 끔)
+        self.async_save = async_save_enabled(env) if async_save is None else bool(async_save)
+        self._pending: PendingSave | None = None
+        self._save_group = None
+        self._save_group_ready = False
         if mode not in CHECKPOINT_FORMATS:
             raise SystemExit(f"devoops_ckpt supports {sorted(CHECKPOINT_FORMATS)}, got {mode}")
         self.mode, self.total, self.cfg_hash, self.policy = mode, total_steps, cfg_hash, policy
@@ -596,6 +716,14 @@ class Session:
 
     def __exit__(self, exc_type, exc, tb) -> bool:
         self._stop_profiler()
+        if exc is None and self._pending is not None:          # finish()를 안 부르고 끝남: 저장을 끝까지 마무리
+            try:
+                self._complete_pending()
+            except BaseException as e:
+                self.progress.write(status="FAILED", error=error_line(e))
+                raise
+        elif exc is not None:                                   # STOP · 예외: 다른 rank가 없을 수 있어 통신 없이 정리
+            self._abandon_pending()
         if isinstance(exc, Stopped):
             self.progress.write(status="STOPPED")
         elif exc is not None:
@@ -671,9 +799,15 @@ class Session:
         self.progress.write(**values)
         if self._prof is not None:
             self._prof.step()
-        if stop_anywhere(dist, stop_requested(self.ckpt_dir)):   # 펜싱 STOP: 한 rank라도 받으면 모두 같은 step에서 멈춤
+        # 펜싱 STOP: 한 rank라도 받으면 모두 같은 step에서 멈춤. 비동기 저장 중이면 모든 rank가 끝났는지도 같은 all_reduce로 모은다
+        pending = self._pending is not None
+        stop, unfinished = any_rank(dist, stop_requested(self.ckpt_dir),
+                                    pending and not self._pending.future.done())
+        if stop:
             print(f"rank {self.rank}: STOP at step {step}", flush=True)
-            raise Stopped(step)
+            raise Stopped(step)                                 # 진행 중 저장은 __exit__에서 기다리고 .done은 안 씀
+        if pending and not unfinished:                          # 모든 rank의 조각이 다 쓰임 → .done
+            self._complete_pending()
         self._mark = time.perf_counter()
 
     def should_save(self, step: int) -> bool:
@@ -681,18 +815,78 @@ class Session:
         return step == self.total or (self.every is not None and step % self.every == 0)
 
     def save(self, model, optimizer, step: int) -> float:
-        """CKPT_DIR/step-N/에 저장하고 .done을 남긴다 (모든 rank). 걸린 초."""
+        """CKPT_DIR/step-N/에 저장하고 .done을 남긴다 (모든 rank). 학습이 멈춘 초.
+
+        동기(기본): 다 쓰고 .done까지 한 뒤 돌아온다.
+        비동기(async_save): 이전 저장이 안 끝났으면 먼저 끝까지 기다리고(.done까지), CPU 복사 뒤 바로 돌아온다.
+        이번 .done은 저장이 모든 rank에서 끝난 뒤 report() · 다음 save() · finish()에서 쓴다.
+        """
+        import torch.distributed as dist
+
+        start = time.perf_counter()
         self.metrics.stage("checkpoint")                        # 저장 중 step이 안 오르는 걸 정체로 보지 않게
-        took = save_checkpoint(self.mode, step, model, optimizer, self.cfg_hash, self.rank, self.ckpt_dir,
-                               self.model_keys, artifacts=self.checkpoint_artifacts, total=self.total)
-        self.metrics.checkpoint(step)
+        self._complete_pending()                                # 겹침 금지
+        if not self.async_save:
+            took = save_checkpoint(self.mode, step, model, optimizer, self.cfg_hash, self.rank, self.ckpt_dir,
+                                   self.model_keys, artifacts=self.checkpoint_artifacts, total=self.total)
+            self._saved(step)
+            if self.rank == 0:
+                print(f"step {step}: saved {step_name(step)} in {took:.1f}s", flush=True)
+        else:
+            if not self._save_group_ready:
+                self._save_group = cpu_group(dist) if self.mode == "fsdp" else None
+                self._save_group_ready = True
+            self._pending = start_async_save(self.mode, step, model, optimizer, self.cfg_hash, self.rank,
+                                             self.ckpt_dir, self.model_keys, group=self._save_group,
+                                             artifacts=self.checkpoint_artifacts, total=self.total, started=start)
+            took = self._pending.blocking
+            if self.rank == 0:
+                print(f"step {step}: saving {step_name(step)} in background (training paused {took:.1f}s)", flush=True)
         self.metrics.stage("train")
-        self.last_saved = step
-        self.progress.write(last_checkpoint_step=step)
-        if self.rank == 0:
-            print(f"step {step}: saved {step_name(step)} in {took:.1f}s", flush=True)
         self._mark = time.perf_counter()                        # 저장 시간이 다음 step 시간에 섞이지 않게
         return took
+
+    def _saved(self, step: int) -> None:
+        self.metrics.checkpoint(step)
+        self.last_saved = step
+        self.progress.write(last_checkpoint_step=step)
+
+    def _complete_pending(self) -> None:
+        """진행 중인 비동기 저장을 끝까지 기다린 뒤 .done (모든 rank가 같이 부른다 — all_reduce 1회).
+
+        어느 rank든 저장이 실패하면 모든 rank가 .done 없이 실패한다 (한 rank만 남아 기다리지 않게)."""
+        import torch.distributed as dist
+
+        p, self._pending = self._pending, None
+        if p is None:
+            return
+        error = None
+        try:
+            p.future.result(timeout=ASYNC_SAVE_TIMEOUT)
+        except BaseException as e:  # noqa: BLE001 — 저장 스레드 실패 · 시간 초과
+            error = e
+        (failed,) = any_rank(dist, error is not None)
+        if failed:
+            why = error_line(error) if error is not None else "another rank failed"
+            raise SystemExit(f"async checkpoint {step_name(p.step)} failed: {why}")
+        done_at = p.done_at if p.done_at is not None else time.perf_counter()
+        write_done(p.step_dir, done_at - p.started, p.blocking, async_save=True)
+        self._saved(p.step)
+        if self.rank == 0:
+            print(f"step {p.step}: saved {step_name(p.step)} in {done_at - p.started:.1f}s "
+                  f"(training paused {p.blocking:.1f}s)", flush=True)
+
+    def _abandon_pending(self) -> None:
+        """STOP · 예외로 끝날 때: 저장 스레드가 끝나길 잠시 기다리되 .done은 쓰지 않는다 (통신 없음).
+        .done이 없으면 사이드카는 그 step을 올리지 않으므로 덜 쓴 조각이 업로드 · 승인되지 않는다."""
+        from concurrent.futures import wait
+
+        p, self._pending = self._pending, None
+        if p is None:
+            return
+        finished, _ = wait([p.future], timeout=ASYNC_SAVE_TIMEOUT)
+        state = "finished" if finished else "still running"
+        print(f"rank {self.rank}: dropped background save of {step_name(p.step)} ({state}, no .done)", flush=True)
 
     # ---------- 끝 ----------
     def finish(self, timeout: float = APPROVAL_WAIT_SECONDS) -> None:
@@ -701,6 +895,7 @@ class Session:
 
         self._stop_profiler()
         self.metrics.stage("finalize")
+        self._complete_pending()                                # 마지막 비동기 저장의 .done까지
         state = wait_approved_all(dist, self.ckpt_dir, self.last_saved, timeout)
         if state == "stopped":
             print(f"rank {self.rank}: STOP while waiting for {step_name(self.last_saved)}", flush=True)
@@ -725,11 +920,16 @@ def _sync() -> None:
 def stop_anywhere(dist, local: bool) -> bool:
     """이 rank의 STOP 여부를 모든 rank에서 모은다 (MAX). STOP 파일은 Pod마다 따로라
     rank 0만 멈추면 나머지는 NCCL 오류로 죽는다 (11/20 펜싱 시험, GPU-244)."""
+    return any_rank(dist, local)[0]
+
+
+def any_rank(dist, *flags: bool) -> list[bool]:
+    """flag마다 '어느 rank든 True인가'. all_reduce(MAX) 한 번으로 여러 개를 같이 모은다."""
     import torch
 
-    t = torch.tensor([1.0 if local else 0.0], device=_device_of(dist))
+    t = torch.tensor([1.0 if f else 0.0 for f in flags], device=_device_of(dist))
     dist.all_reduce(t, op=dist.ReduceOp.MAX)
-    return t.item() > 0
+    return [v > 0 for v in t.tolist()]
 
 
 def wait_approved_all(dist, ckpt_dir: str, step: int, timeout: float, poll: float = 2.0) -> str:

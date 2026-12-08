@@ -41,6 +41,25 @@ def stop_file(ckpt_dir: Path) -> Path:
     return ckpt_dir / "STOP"
 
 
+def read_save_timing(done: Path) -> dict:
+    """trainer가 .done에 남긴 저장 시간 (GPU-376) → {"save_ms", "save_blocking_ms"} (없는 칸은 None).
+
+    .done은 빈 파일이어도 된다 (예전 trainer · ckpt-init 재개 표시 · 라이브러리 없이 짠 train.py). 못 읽으면 None."""
+    import json
+
+    out: dict = {"save_ms": None, "save_blocking_ms": None}
+    try:
+        body = json.loads(done.read_text() or "{}")
+    except (OSError, ValueError):
+        return out
+    if isinstance(body, dict):
+        for k in out:
+            v = body.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
+                out[k] = int(v)
+    return out
+
+
 def parse_done(name: str) -> int | None:
     """'step-00001200.done' -> 1200"""
     if name.startswith("step-") and name.endswith(".done"):

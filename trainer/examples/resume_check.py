@@ -3,6 +3,7 @@
 사용자 코드가 쓰는 공개 API 그대로: devoops_ckpt.fit() (+ 루프를 직접 짜는 사용자를 위한 Session의 STOP · 실패 기록).
 CPU · gloo · 2 프로세스.
   python3 trainer/examples/resume_check.py          # fsdp · ddp 둘 다
+  CKPT_ASYNC_SAVE=1 python3 trainer/examples/resume_check.py   # 비동기 저장으로 (GPU-376)
 torch만 있으면 된다 (GPU · transformers 불필요). 모델은 작은 Linear 묶음.
 """
 
@@ -46,6 +47,7 @@ def net():
     return nn.Sequential(nn.Linear(8, 16), nn.ReLU(), nn.Linear(16, 16), nn.ReLU(), nn.Linear(16, 1))
 
 
+ASYNC = ckpt.async_save_enabled(os.environ)  # 비동기 저장으로 같은 결과인지 (GPU-376)
 DATA = TensorDataset(torch.randn(WORLD * BATCH * SPE, 8, generator=torch.Generator().manual_seed(7)))
 
 
@@ -76,7 +78,8 @@ def run(mode, root, ckpt_dir, max_steps, **kw):
     # 지표 서버 끔(METRICS_PORT 0), 진행률은 임시 파일에 (rank 0만 씀). lr은 고정(끊은 길이와 무관하게 같게)
     return ckpt.fit(model=net, dataset=DATA, loss_fn=loss_fn, config=config(mode, max_steps),
                     lr_schedule=lambda step, total: None, ckpt_dir=ckpt_dir,
-                    progress_file=os.path.join(root, "progress.json"), generation=1, metrics_port=0, env={}, **kw)
+                    progress_file=os.path.join(root, "progress.json"), generation=1, metrics_port=0, env={},
+                    async_save=ASYNC, **kw)
 
 
 def worker(rank, mode, root, port):
@@ -112,7 +115,7 @@ def worker(rank, mode, root, port):
         raise ValueError("bad batch")
     try:
         ckpt.fit(model=net, dataset=DATA, loss_fn=bad, config=config(mode, TOTAL), ckpt_dir=os.path.join(root, "d"),
-                 progress_file=os.path.join(root, "progress.json"), generation=1, metrics_port=0, env={})
+                 progress_file=os.path.join(root, "progress.json"), generation=1, metrics_port=0, env={}, async_save=ASYNC)
         raise AssertionError("error swallowed")
     except ValueError:
         pass
@@ -130,7 +133,7 @@ def worker(rank, mode, root, port):
     dist.barrier()
     try:
         with ckpt.Session(mode=mode, total_steps=TOTAL, ckpt_dir=own, progress_file=os.path.join(root, "progress.json"),
-                          generation=1, metrics_port=0, env={}) as s:
+                          generation=1, metrics_port=0, env={}, async_save=ASYNC) as s:
             s.report(TOTAL + 1, 0.0)                  # float loss → loss all_reduce 없음, STOP은 모든 rank에서 모음
         raise AssertionError("STOP ignored")
     except ckpt.Stopped as e:
@@ -142,7 +145,7 @@ def worker(rank, mode, root, port):
     # F. 마지막 승인을 기다리는 중 rank 0만 STOP → 모든 rank가 Stopped (승인 대기에서 rank 1만 남지 않게)
     try:
         with ckpt.Session(mode=mode, total_steps=TOTAL, ckpt_dir=own, progress_file=os.path.join(root, "progress.json"),
-                          generation=1, metrics_port=0, env={}) as s:
+                          generation=1, metrics_port=0, env={}, async_save=ASYNC) as s:
             s.last_saved = TOTAL                      # .approved 없음 → STOP이 없으면 시간 초과까지 기다릴 상황
             s.finish(timeout=60)
         raise AssertionError("STOP ignored while waiting")

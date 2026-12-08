@@ -69,6 +69,16 @@ def compute_job(cur, job_id: str) -> JobResult | None:
         "SELECT (payload->>'step_seconds')::float FROM data.events WHERE type = 'job.progress' AND job_id = %s "
         "AND payload ? 'step_seconds' ORDER BY occurred_at DESC LIMIT 1", (job_id,)).fetchone()
     step_seconds = step_seconds[0] if step_seconds else None
+    if step_seconds is None:
+        # trainer는 저장 간격을 스스로 정할 때만 step_seconds를 보낸다. 간격을 고정한 잡(EKS R 시나리오 등)은
+        # 같은 세대의 이어진 진행 보고 (시각 차 ÷ step 차) 중앙값으로 대신한다 (GPU-371)
+        step_seconds = cur.execute(
+            "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY dt / ds) FROM ("
+            " SELECT EXTRACT(EPOCH FROM occurred_at - lag(occurred_at) OVER w) AS dt,"
+            "        (payload->>'step')::bigint - lag((payload->>'step')::bigint) OVER w AS ds"
+            " FROM data.events WHERE type = 'job.progress' AND job_id = %s AND payload ? 'step'"
+            " WINDOW w AS (PARTITION BY generation ORDER BY occurred_at)) x WHERE ds > 0",
+            (job_id,)).fetchone()[0]
 
     lost, downtime = 0, 0.0
     lost_known = True

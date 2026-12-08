@@ -1,4 +1,4 @@
--- GPU-374: data_app으로 017 이후 적용. 재실행 가능. 원본 events 권한 추가 없음.
+-- GPU-374: data_app으로 019 이후 적용 (원래 018, 번호 겹침으로 020). 재실행 가능. 원본 events 권한 추가 없음.
 -- 기존 열 순서·정의를 유지하고 마지막에 표시용 action/state만 추가한다.
 SET search_path = data;
 CREATE OR REPLACE VIEW v_ui_incident_events AS
