@@ -251,6 +251,30 @@ def test_natural_faults_far_apart_in_same_generation_stay_separate(conn):
     assert conn.execute("SELECT count(*) FROM data.v_incidents").fetchone()[0] == 2
 
 
+# ---- 스팟 예고 뒤 같은 노드 소실은 한 장애 (GPU-370, db/018) ----
+
+def _spot_then(conn, *, node2, after):
+    event(conn, "fault.detected", T("05:00"), job="S", gen=1, node="n1",
+          payload={"ts": T("04:30"), "dedup_key": "n1|spot|1", "source": "spot"})
+    event(conn, "fault.detected", T(after), job="S", gen=1, node=node2,
+          payload={"ts": T(after), "dedup_key": f"{node2}|node|2", "source": "node"})
+    return conn.execute("SELECT injection_id FROM data.v_incidents").fetchall()
+
+
+def test_spot_notice_then_node_lost_is_one_incident(conn):
+    """12/7 59526640: spot 예고 11:42:49 → 같은 노드 소실 11:45:19 (150초). 이른 spot 신호 하나만 남는다."""
+    rows = _spot_then(conn, node2="n1", after="07:30")
+    assert len(rows) == 1
+
+
+def test_spot_notice_then_other_node_after_120s_stays_separate(conn):
+    assert len(_spot_then(conn, node2="n2", after="07:30")) == 2
+
+
+def test_spot_notice_then_same_node_after_5_minutes_stays_separate(conn):
+    assert len(_spot_then(conn, node2="n1", after="10:30")) == 2
+
+
 def test_grafana_can_read_view_with_evidence(pg_dsn, conn):
     import psycopg
     _natural_fault_with_failure(conn)
