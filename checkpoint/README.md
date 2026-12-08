@@ -128,6 +128,8 @@ EKS → 온프레 Kafka는 사이트 간 VPN을 지난다. 오래 끊기거나 �
 ## trainer와의 약속
 
 - 저장: `CKPT_DIR/step-XXXXXXXX/`에 다 쓴 뒤 마지막에 `step-XXXXXXXX.done`
+  - `.done` 내용 (GPU-376): 빈 파일이어도 되고, devoops_ckpt 라이브러리는 JSON `{"save_ms", "save_blocking_ms", "async"}`을 쓴다 (임시 파일 `.done.<pid>.tmp` → rename). 사이드카는 이름으로 판단하고, 내용은 rank 0 것만 읽어 `checkpoint.approved`의 `save_ms` · `save_blocking_ms`로 보낸다 (못 읽으면 null)
+  - 비동기 저장(`CKPT_ASYNC_SAVE=1`, 잡 설정 `checkpoint_policy.async_save`, 당분간 FSDP만)이어도 `.done`은 모든 rank의 파일 쓰기가 끝난 뒤에만 생긴다 → 사이드카 동작은 같다
 - step마다 `CKPT_DIR/STOP` 확인 → 있으면 저장 없이 종료 코드 75
 - 재개: ckpt-init이 `CKPT_DIR/resume.json`(`approved_step` · `start_step` · `step_dir`)을 남긴다 **[노찬경과 형식 합의 필요]**
 
