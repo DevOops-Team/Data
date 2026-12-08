@@ -141,6 +141,10 @@ def pg_dsn():
     with psycopg.connect(f"{base} user=data_app", autocommit=True) as c:
         c.execute(sql021)
         c.execute(sql021)                                        # 다시 실행해도 안전한지
+    sql022 = (ROOT / "db" / "022_site_recovered_exclude.sql").read_text()
+    with psycopg.connect(f"{base} user=data_app", autocommit=True) as c:
+        c.execute(sql022)
+        c.execute(sql022)                                        # 다시 실행해도 안전한지
     yield {"owner": f"{base} user=data_app", "collector": f"{base} user=data_collector",
            "exporter": f"{base} user=postgres_exporter", "backend": f"{base} user=backend_ro",
            "grafana": f"{base} user=grafana_ro"}
