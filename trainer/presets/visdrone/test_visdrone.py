@@ -24,6 +24,72 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual([x['image'] for x in v.select_examples(records)], ['0','4','9','14','19'])
         self.assertEqual(v.select_examples(records), v.select_examples(list(reversed(records))))
 
+class TrainingShapedInferenceTests(unittest.TestCase):
+    """GPU-377: 학습은 비율을 무시한 640×640 입력이므로 비교 추론도 같은 입력을 쓴다."""
+
+    def test_square_input_boxes_map_back_to_source_coordinates(self):
+        self.assertEqual(v.to_original([[64, 32, 320, 640]], 1280, 720), [[128., 36., 640., 720.]])
+
+    def test_evaluate_predicts_on_square_input_and_scores_in_source_coordinates(self):
+        import json
+        import sys
+        import tempfile
+        from types import ModuleType, SimpleNamespace
+        from unittest.mock import patch
+        import numpy as np
+        import torch
+
+        class FakeImage:
+            def __init__(self, size):
+                self.size = size
+            def convert(self, mode):
+                return self
+            def resize(self, size):
+                return FakeImage(size)
+            def __array__(self, dtype=None, copy=None):
+                return np.zeros((self.size[1], self.size[0], 3), dtype=np.uint8)
+
+        predicted_sizes, saved = [], []
+
+        class FakeYOLO:
+            def __init__(self, path):
+                self.model = None
+            def predict(self, image, **kwargs):
+                predicted_sizes.append(image.size)
+                # 정답 [100, 72, 300, 216] (1280×720)을 640×640 입력 좌표로 표현한 박스
+                boxes = SimpleNamespace(xyxy=torch.tensor([[50., 64., 150., 192.]]),
+                                        cls=torch.tensor([3.]), conf=torch.tensor([.9]))
+                return [SimpleNamespace(boxes=boxes, names=dict(enumerate(v.CLASSES)))]
+
+        class FakeResults:
+            def __init__(self, orig_img, path, names, boxes):
+                saved.append((orig_img.shape, [[round(x, 3) for x in b] for b in boxes.tolist()]))
+            def save(self, filename):
+                Path(filename).write_bytes(b'jpg')
+
+        pil, pil_image = ModuleType('PIL'), ModuleType('PIL.Image')
+        pil_image.open = lambda stream: FakeImage((1280, 720))
+        pil.Image = pil_image
+        ultra, results = ModuleType('ultralytics'), ModuleType('ultralytics.engine.results')
+        ultra.YOLO, results.Results = FakeYOLO, FakeResults
+        modules = {'PIL': pil, 'PIL.Image': pil_image, 'ultralytics': ultra,
+                   'ultralytics.engine': ModuleType('ultralytics.engine'), 'ultralytics.engine.results': results}
+        model = torch.nn.Linear(1, 1)
+        with tempfile.TemporaryDirectory() as workspace:
+            root = Path(workspace)
+            (root / 'model').mkdir()
+            rows = [{'image': 'a.jpg', 'boxes': [[3, 100, 72, 300, 216]], 'ignored': []}]
+            (root / 'model' / 'examples.json').write_text(json.dumps(rows))
+            with patch.dict(sys.modules, modules), patch.object(v, 'image_bytes', return_value=b''):
+                report = v.evaluate(model, root, root / 'out')
+            self.assertTrue((root / 'out' / '01.jpg').exists())
+        self.assertEqual(predicted_sizes, [(640, 640)])
+        self.assertEqual(report['totals']['tp'], 1)
+        self.assertEqual(report['totals']['fp'], 0)
+        self.assertEqual(saved, [((720, 1280, 3), [[100., 72., 300., 216., .9, 3.]])])
+        self.assertEqual(report['input'], '640x640 stretch (same as training)')
+
+
 class ReadOnlyDatasetStartupTests(unittest.TestCase):
     def test_main_uses_scratch_for_baseline_and_keeps_artifacts_after_cleanup(self):
         import json
