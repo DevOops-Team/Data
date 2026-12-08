@@ -55,9 +55,47 @@ def test_checkpoint_approved_matches_collector_contract(names, fencing, store, t
     assert p["size_bytes"] == sum(f["size_bytes"] for f in manifest["files"])
     assert (p["world_size"], p["format"], p["config_sha256"]) == (WORLD, "fsdp-dcp", "cfg-sha")
     assert isinstance(p["upload_ms"], int)
+    assert p["save_ms"] is None and p["save_blocking_ms"] is None   # 빈 .done (예전 trainer)
     for k in ("saved_at", "approved_at"):                         # 시간대 포함 ISO 8601 (수집기 검증)
         assert datetime.fromisoformat(p[k].replace("Z", "+00:00")).tzinfo is not None
     assert p["saved_at"] <= p["approved_at"] == ev["occurred_at"]
+
+
+def test_save_timing_from_done_goes_to_payload(names, fencing, store, tmp_path):
+    """trainer가 .done에 남긴 저장 시간 (GPU-376) → save_ms(→ data.checkpoints.save_ms) · save_blocking_ms."""
+    import json
+
+    fencing.create_job(JOB)
+    cs = [cfg(names, tmp_path, gen=1, rank=r, cluster="eks-a", pod=f"r{r}") for r in range(WORLD)]
+    from ckpt.init_main import run as init_run
+    for c in cs:
+        assert init_run(c, fencing, store) == 0
+        fake_save(c, 100)
+    layout.done_marker(cs[0].ckpt_dir, 100).write_text(
+        json.dumps({"save_ms": 9100, "save_blocking_ms": 420, "async": True}))
+    layout.done_marker(cs[1].ckpt_dir, 100).write_text(
+        json.dumps({"save_ms": 1, "save_blocking_ms": 1, "async": True}))   # rank 0 값만 쓴다
+    scs = [sidecar(c, fencing, store) for c in cs]
+    pubs = [ListPublisher(), ListPublisher()]
+    for sc, p in zip(scs, pubs):
+        sc.publisher = p
+    scs[1].tick()
+    scs[0].tick()
+    p = pubs[0].sent[0][2]["payload"]
+    assert (p["save_ms"], p["save_blocking_ms"]) == (9100, 420)
+
+
+def test_empty_or_bad_done_has_no_save_timing(tmp_path):
+    none = {"save_ms": None, "save_blocking_ms": None}
+    done = tmp_path / "step-00000100.done"
+    done.touch()
+    assert layout.read_save_timing(done) == none
+    done.write_text("{not json")
+    assert layout.read_save_timing(done) == none
+    done.write_text('{"save_ms": -1, "save_blocking_ms": true}')
+    assert layout.read_save_timing(done) == none
+    assert layout.read_save_timing(tmp_path / "missing.done") == none
+    assert layout.parse_done("step-00000100.done.123.tmp") is None   # trainer 임시 파일은 안 봄
 
 
 def test_republish_same_step_has_same_event_id(names, fencing, store, tmp_path):

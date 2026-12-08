@@ -125,6 +125,14 @@ def pg_dsn():
     with psycopg.connect(f"{base} user=data_app", autocommit=True) as c:
         c.execute(sql017)
         c.execute(sql017)                                        # 다시 실행해도 안전한지
+    sql018 = (ROOT / "db" / "018_incident_same_node_dedup.sql").read_text()
+    with psycopg.connect(f"{base} user=data_app", autocommit=True) as c:
+        c.execute(sql018)
+        c.execute(sql018)                                        # 다시 실행해도 안전한지
+    sql019 = (ROOT / "db" / "019_incident_next_injection_bound.sql").read_text()
+    with psycopg.connect(f"{base} user=data_app", autocommit=True) as c:
+        c.execute(sql019)
+        c.execute(sql019)                                        # 다시 실행해도 안전한지
     yield {"owner": f"{base} user=data_app", "collector": f"{base} user=data_collector",
            "exporter": f"{base} user=postgres_exporter", "backend": f"{base} user=backend_ro",
            "grafana": f"{base} user=grafana_ro"}

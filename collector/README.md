@@ -24,7 +24,7 @@ Kafka 토픽의 사건을 읽어 PostgreSQL `gpuf_data`의 `data` 스키마(`db/
 |---|---|---|
 | `experiment.started` | `exp_id`, `scenario`, `policy`, `spare_enabled` | `name`, `fault_type`, `checkpoint_every_steps`, `conditions`, `note` |
 | `experiment.ended` | `exp_id` | |
-| `checkpoint.approved` | 봉투 `job_id`·`generation` + `step`, `format`, `world_size`, `manifest_key`, `file_count`, `size_bytes`, `config_sha256` | `image_digest`, `save_ms`, `upload_ms`, `saved_at`, `approved_at` |
+| `checkpoint.approved` | 봉투 `job_id`·`generation` + `step`, `format`, `world_size`, `manifest_key`, `file_count`, `size_bytes`, `config_sha256` | `image_digest`, `save_ms`, `upload_ms`, `saved_at`, `approved_at` (`save_blocking_ms`는 칸 없이 `data.events.payload`에만, GPU-376) |
 | `job.submitted` | 봉투 `job_id`·`generation` | `jobset_name`, `gpus`, `strategy`, `queue`, `exp_id`, `config_sha256`, `image_digest` |
 | `job.started` · `job.resumed` · `job.completed` · `job.failed` · `job.fenced` · `job.stopped` · `job.cancelled` | 봉투 `job_id`·`generation` | |
 | `job.progress` | 봉투 `job_id`·`generation` + `step` | `status`, `total_steps`, `loss`, `last_checkpoint_step`, `checkpoint_every_steps`, `step_seconds` (빠진 칸은 이전 값 유지, 더 새로운 세대·시각일 때만 덮어씀) |

@@ -213,12 +213,17 @@ class Sidecar:
             saved_at = (datetime.fromtimestamp(done.stat().st_mtime, timezone.utc)
                         .isoformat(timespec="milliseconds").replace("+00:00", "Z")) if done.exists() else approved_at
             files = manifest["files"]
+            timing = layout.read_save_timing(done)              # rank 0 trainer의 저장 시간 (GPU-376)
             payload = {
                 "step": step, "format": manifest["format"], "world_size": manifest["world_size"],
                 "manifest_key": layout.s3_manifest_key(cfg.job_id, cfg.generation, step),
                 "file_count": len(files), "size_bytes": sum(int(f["size_bytes"]) for f in files),
                 "config_sha256": manifest.get("config_sha256") or "unknown",
                 "image_digest": manifest.get("image_digest"),
+                # save_ms: 저장 시작 → 모든 조각을 다 씀 (→ data.checkpoints.save_ms)
+                # save_blocking_ms: 그중 학습이 멈춘 시간 (동기 저장이면 save_ms와 같음, DB 칸 없음 → data.events payload)
+                "save_ms": timing["save_ms"],
+                "save_blocking_ms": timing["save_blocking_ms"],
                 "upload_ms": self._upload_ms.get(step),     # rank 0 업로드 시간 (재시작 뒤면 없음)
                 "saved_at": saved_at,                         # .done 파일 시각 = trainer 저장 완료
                 "approved_at": approved_at,

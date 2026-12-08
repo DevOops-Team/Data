@@ -92,7 +92,8 @@ rank 0 사이드카가 승인(OK · ALREADY)하면 `job.lifecycle` 토픽에 `ch
 - 환경 변수: `KAFKA_BOOTSTRAP`(없으면 발행 안 함) · `KAFKA_TOPIC_LIFECYCLE`(job.lifecycle) · `NODE_NAME`(Downward API `spec.nodeName`)
 - `event_id` = `ckpt-{job}-g{세대 4자리}-s{step 8자리}` → 같은 step을 다시 보내도 DB에는 한 번만
 - 메시지 키 = `job_id` (같은 job 사건은 같은 파티션 → 순서 유지)
-- payload: `step` `format` `world_size` `manifest_key` `file_count` `size_bytes` `config_sha256`(필수, 수집기 기준) + `image_digest` `upload_ms`(rank 0 업로드) `saved_at`(.done 시각) `approved_at`
+- payload: `step` `format` `world_size` `manifest_key` `file_count` `size_bytes` `config_sha256`(필수, 수집기 기준) + `image_digest` `save_ms` · `save_blocking_ms`(rank 0 trainer가 `.done`에 남긴 저장 시간 JSON, 빈 `.done`이면 null — GPU-376) `upload_ms`(rank 0 업로드) `saved_at`(.done 시각) `approved_at`
+  - `save_ms` = 저장 시작 → 모든 조각을 다 씀 (→ `data.checkpoints.save_ms`), `save_blocking_ms` = 그중 학습이 멈춘 시간 (비동기 저장이면 짧다, DB 칸 없이 `data.events.payload`)
 - 최선 노력: Kafka 장애 · 전달 실패가 있어도 체크포인트 저장 · 승인은 그대로. 프로듀서는 `acks=all` · 멱등 · **30분**까지 재시도(`KAFKA_MESSAGE_TIMEOUT_MS`, 장애 복구 규약의 재개 대기 30분과 맞춤)
 
 ### 진행률 사건 발행 (Kafka `job.progress`, GPU-141)
