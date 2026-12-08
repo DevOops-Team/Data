@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 import zipfile
 from datetime import datetime, timezone
-from train import CLASSES, parse_annotations, select_examples
+from train import CLASSES, IMAGE_SIZE, parse_annotations, select_examples
 
 
 def digest(path):
@@ -53,7 +53,7 @@ def prepare(downloads, output):
     shutil.copyfile(downloads / 'yolo26n.pt', output / 'model' / 'source.pt')
     (output / 'model' / 'config.json').write_text(json.dumps({'model_type': 'yolo26n', 'classes': CLASSES,
         'initialization': 'COCO pretrained backbone/neck and compatible layers; ten-class head initialized with seed 42',
-        'image_size': 640, 'parameters': sum(p.numel() for p in model.parameters())}, indent=2))
+        'image_size': IMAGE_SIZE, 'parameters': sum(p.numel() for p in model.parameters())}, indent=2))
     (output / 'model' / 'examples.json').write_text(json.dumps(select_examples(splits['val']), indent=2))
     shutil.copyfile(Path(__file__).with_name('train.py'), output / 'code' / 'train.py')
     files = [{'name': str(p.relative_to(output)), 'sha256': digest(p), 'size_bytes': p.stat().st_size}
