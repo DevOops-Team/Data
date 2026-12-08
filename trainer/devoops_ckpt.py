@@ -519,7 +519,8 @@ def ddp_state(step, model, optimizer, cfg_hash, keys=None) -> dict:
     }
 
 
-def write_done(step_dir: str, save_seconds: float, blocking_seconds: float, async_save: bool) -> None:
+def write_done(step_dir: str, save_seconds: float, blocking_seconds: float, async_save: bool,
+               fallback: str | None = None) -> None:
     """step-N.done을 남긴다 = 이 rank의 저장 끝 (사이드카가 이걸 보고 업로드 · 승인).
 
     내용은 저장 시간 JSON (GPU-376). 사이드카 rank 0이 checkpoint.approved의 save_ms · save_blocking_ms로 보낸다.
@@ -527,16 +528,20 @@ def write_done(step_dir: str, save_seconds: float, blocking_seconds: float, asyn
       save_blocking_ms  그중 학습이 멈춘 시간 (비동기면 이전 저장 대기 + state_dict · CPU 복사(staging)까지)
     빈 .done(예전 trainer · ckpt-init 재개 표시)도 그대로 유효하다: 사이드카는 이름만 보고, 내용은 없으면 비운다.
     임시 파일에 쓰고 rename해서 사이드카가 반쯤 쓴 내용을 읽지 않게 한다 (.done.<pid>.tmp는 사이드카가 안 본다).
+    fallback: 비동기를 켰지만 이번 회차는 동기로 바꾼 이유 (GPU-382, "memory") → "async_fallback" 칸. 사이드카는 안 본다.
     """
     body = {"save_ms": int(round(save_seconds * 1000)), "save_blocking_ms": int(round(blocking_seconds * 1000)),
             "async": async_save}
+    if fallback:
+        body["async_fallback"] = fallback
     tmp = f"{step_dir}.done.{os.getpid()}.tmp"      # 폴더를 같이 쓰는 rank(로컬 시험)끼리 겹치지 않게
     with open(tmp, "w") as f:
         json.dump(body, f)
     os.replace(tmp, step_dir + ".done")
 
 
-def save_checkpoint(mode, step, model, optimizer, cfg_hash, rank, ckpt_dir, keys=None, *, artifacts=None, total=0) -> float:
+def save_checkpoint(mode, step, model, optimizer, cfg_hash, rank, ckpt_dir, keys=None, *, artifacts=None, total=0,
+                    fallback: str | None = None) -> float:
     """CKPT_DIR/step-N/에 쓰고 .done을 마지막에 남긴다 (동기). 걸린 초를 돌려준다."""
     import torch.distributed as dist
 
@@ -551,7 +556,7 @@ def save_checkpoint(mode, step, model, optimizer, cfg_hash, rank, ckpt_dir, keys
         artifacts(model, step_dir, step, total)
     dist.barrier()  # 모든 조각과 시연 결과가 다 쓰인 뒤에만 .done
     took = time.perf_counter() - start
-    write_done(step_dir, took, took, async_save=False)
+    write_done(step_dir, took, took, async_save=False, fallback=fallback)
     return took
 
 
@@ -567,6 +572,100 @@ ASYNC_SAVE_TIMEOUT = 600.0               # 초. 저장 스레드 대기 · 저�
 
 def async_save_enabled(env) -> bool:
     return str(env.get(ASYNC_SAVE_ENV, "0")).strip().lower() in ("1", "true", "yes", "on")
+
+
+# ---------- 비동기 저장 메모리 가드 (GPU-382) ----------
+# 비동기 저장은 저장이 끝날 때까지 이 rank의 state_dict 사본을 CPU RAM에 한 벌 더 든다 (FSDP: 이 rank 조각, DDP: rank 0이 전체).
+# Pod memory limit(14Gi)을 넘으면 OOMKilled라, 저장 직전에 cgroup 여유와 비교해 모자라면 그 회차만 동기로 저장한다.
+# 결정은 모든 rank가 같아야 한다 (한 rank만 동기면 DCP 집단 통신이 어긋남) → any_rank all_reduce로 하나라도 모자라면 모두 동기.
+ASYNC_MEM_MARGIN_ENV = "CKPT_ASYNC_MEM_MARGIN_MB"   # 여유 마진 (MiB). 없으면 max(1GiB, limit의 10%)
+CGROUP_ROOT_ENV = "CKPT_CGROUP_ROOT"                # cgroup 경로 (시험용). 기본 /sys/fs/cgroup
+CGROUP_UNLIMITED = 1 << 60                          # v1 무제한 값(9223372036854771712 등)은 이보다 크다
+GIB = 1 << 30
+
+
+def _read_int(path: str) -> int | None:
+    try:
+        with open(path) as f:
+            text = f.read().strip()
+    except OSError:
+        return None
+    if text == "max":
+        return -1
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
+def _stat_value(path: str, key: str) -> int:
+    try:
+        with open(path) as f:
+            for line in f:
+                name, _, value = line.partition(" ")
+                if name == key:
+                    return int(value)
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def memory_headroom(root: str = "/sys/fs/cgroup") -> dict | None:
+    """이 컨테이너 cgroup의 메모리 한도와 여유 {"limit", "free"} (바이트). 한도가 없거나 못 읽으면 None (가드 안 함).
+
+    free = 한도 − (사용량 − inactive_file). 사용량에는 되돌려 받을 수 있는 파일 캐시가 섞여 있어 inactive_file은 빼 준다.
+    cgroup v2(memory.max · memory.current · memory.stat), 없으면 v1(memory/memory.limit_in_bytes · usage_in_bytes)."""
+    for limit_f, usage_f, stat_f, inactive in (
+            ("memory.max", "memory.current", "memory.stat", "inactive_file"),
+            ("memory/memory.limit_in_bytes", "memory/memory.usage_in_bytes", "memory/memory.stat",
+             "total_inactive_file"),
+            ("memory.limit_in_bytes", "memory.usage_in_bytes", "memory.stat", "total_inactive_file")):
+        limit = _read_int(os.path.join(root, limit_f))
+        if limit is None:
+            continue
+        if limit < 0 or limit >= CGROUP_UNLIMITED:
+            return None
+        usage = _read_int(os.path.join(root, usage_f))
+        if usage is None or usage < 0:
+            return None
+        used = max(0, usage - _stat_value(os.path.join(root, stat_f), inactive))
+        return {"limit": limit, "free": limit - used}
+    return None
+
+
+def async_mem_margin(env, limit: int) -> int:
+    """여유 마진 (바이트). env CKPT_ASYNC_MEM_MARGIN_MB가 있으면 그 값, 없으면 max(1GiB, 한도의 10%).
+    마진은 저장 중에도 계속되는 학습 · 데이터 로더 · 저장 스레드 버퍼가 쓰는 몫이다 (14Gi 한도면 1.4GiB)."""
+    raw = str(env.get(ASYNC_MEM_MARGIN_ENV, "")).strip()
+    if raw:
+        try:
+            return max(0, int(float(raw) * (1 << 20)))
+        except ValueError:
+            pass
+    return max(GIB, limit // 10)
+
+
+def state_nbytes(obj) -> int:
+    """state_dict의 텐서 바이트 합 = stage_to_cpu가 이 rank에 새로 만들 CPU 사본 크기.
+    FSDP 조각(ShardedTensor)은 이 rank의 local shard만, DTensor는 to_local()만 센다 (복사도 로컬 조각만 한다)."""
+    import torch
+
+    if isinstance(obj, dict):
+        return sum(state_nbytes(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return sum(state_nbytes(v) for v in obj)
+    if isinstance(obj, torch.Tensor):
+        if hasattr(obj, "local_shards"):
+            return sum(state_nbytes(s.tensor) for s in obj.local_shards())
+        if hasattr(obj, "to_local"):
+            return state_nbytes(obj.to_local())
+        return obj.numel() * obj.element_size()
+    return 0
+
+
+def memory_short(need: int, headroom: dict | None, margin: int) -> bool:
+    """이번 사본(need)을 들면 마진 아래로 내려가나. 한도를 모르면(None) 모자라지 않은 것으로 본다."""
+    return headroom is not None and need + margin > headroom["free"]
 
 
 def stage_to_cpu(obj):
@@ -608,8 +707,9 @@ def cpu_group(dist):
 
 
 def start_async_save(mode, step, model, optimizer, cfg_hash, rank, ckpt_dir, keys=None, *, group=None,
-                     artifacts=None, total=0, started=None) -> PendingSave:
-    """state_dict를 CPU로 복사하고 쓰기는 뒤 스레드에 맡긴다. .done은 쓰지 않는다 (complete에서)."""
+                     artifacts=None, total=0, started=None, state=None) -> PendingSave:
+    """state_dict를 CPU로 복사하고 쓰기는 뒤 스레드에 맡긴다. .done은 쓰지 않는다 (complete에서).
+    state: 이미 만든 fsdp_state · ddp_state (메모리 가드가 크기를 재려고 먼저 만든 것, GPU-382). 없으면 여기서 만든다."""
     from concurrent.futures import Future, ThreadPoolExecutor
 
     started = time.perf_counter() if started is None else started
@@ -618,13 +718,13 @@ def start_async_save(mode, step, model, optimizer, cfg_hash, rank, ckpt_dir, key
     if mode == "fsdp":
         import torch.distributed.checkpoint as dcp
 
-        staged = stage_to_cpu(fsdp_state(step, model, optimizer, cfg_hash, keys))
+        staged = stage_to_cpu(state if state is not None else fsdp_state(step, model, optimizer, cfg_hash, keys))
         # 저장 형식은 동기 dcp.save와 같다 (같은 FileSystemWriter) → 불러오기 · 사이드카 그대로
         future = dcp.async_save(staged, checkpoint_id=step_dir, process_group=group)
     elif rank == 0:
         import torch
 
-        staged = stage_to_cpu(ddp_state(step, model, optimizer, cfg_hash, keys))
+        staged = stage_to_cpu(state if state is not None else ddp_state(step, model, optimizer, cfg_hash, keys))
         pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ckpt-save")
         future = pool.submit(torch.save, staged, os.path.join(step_dir, "checkpoint.pt"))
         future.add_done_callback(lambda _: pool.shutdown(wait=False))
@@ -676,6 +776,8 @@ class Session:
         # 비동기 저장 (GPU-376). None이면 env CKPT_ASYNC_SAVE (기본 끔)
         self.async_save = async_save_enabled(env) if async_save is None else bool(async_save)
         self._pending: PendingSave | None = None
+        self._cgroup_root = str(env.get(CGROUP_ROOT_ENV) or "/sys/fs/cgroup")   # 메모리 가드 (GPU-382)
+        self._env = env
         self._save_group = None
         self._save_group_ready = False
         if mode not in CHECKPOINT_FORMATS:
@@ -833,18 +935,56 @@ class Session:
             if self.rank == 0:
                 print(f"step {step}: saved {step_name(step)} in {took:.1f}s", flush=True)
         else:
-            if not self._save_group_ready:
-                self._save_group = cpu_group(dist) if self.mode == "fsdp" else None
-                self._save_group_ready = True
-            self._pending = start_async_save(self.mode, step, model, optimizer, self.cfg_hash, self.rank,
-                                             self.ckpt_dir, self.model_keys, group=self._save_group,
-                                             artifacts=self.checkpoint_artifacts, total=self.total, started=start)
-            took = self._pending.blocking
-            if self.rank == 0:
-                print(f"step {step}: saving {step_name(step)} in background (training paused {took:.1f}s)", flush=True)
+            state = self._async_state(model, optimizer, step)
+            if self._memory_short(state, step):                 # 메모리 가드 (GPU-382): 이번 회차만 동기
+                save_checkpoint(self.mode, step, model, optimizer, self.cfg_hash, self.rank, self.ckpt_dir,
+                                self.model_keys, artifacts=self.checkpoint_artifacts, total=self.total,
+                                fallback="memory")
+                took = time.perf_counter() - start                  # 크기 재기 · 여유 확인 포함
+                self._saved(step)
+                if self.rank == 0:
+                    print(f"step {step}: saved {step_name(step)} in {took:.1f}s (sync, not enough memory for async)",
+                          flush=True)
+            else:
+                if not self._save_group_ready:
+                    self._save_group = cpu_group(dist) if self.mode == "fsdp" else None
+                    self._save_group_ready = True
+                self._pending = start_async_save(self.mode, step, model, optimizer, self.cfg_hash, self.rank,
+                                                 self.ckpt_dir, self.model_keys, group=self._save_group,
+                                                 artifacts=self.checkpoint_artifacts, total=self.total, started=start,
+                                                 state=state)
+                took = self._pending.blocking
+                if self.rank == 0:
+                    print(f"step {step}: saving {step_name(step)} in background (training paused {took:.1f}s)",
+                          flush=True)
         self.metrics.stage("train")
         self._mark = time.perf_counter()                        # 저장 시간이 다음 step 시간에 섞이지 않게
         return took
+
+    def _async_state(self, model, optimizer, step: int):
+        """비동기로 복사할 state_dict (아직 복사 전). DDP는 rank 0만 쓰므로 다른 rank는 None (사본 없음)."""
+        if self.mode == "fsdp":
+            return fsdp_state(step, model, optimizer, self.cfg_hash, self.model_keys)
+        if self.rank == 0:
+            return ddp_state(step, model, optimizer, self.cfg_hash, self.model_keys)
+        return None
+
+    def _memory_short(self, state, step: int) -> bool:
+        """이번 사본을 들면 cgroup 여유가 마진 아래로 내려가는 rank가 하나라도 있나 (모든 rank가 같이 부른다 — all_reduce 1회).
+        모자란 rank는 필요 · 여유 바이트를 로그로 남긴다."""
+        import torch.distributed as dist
+
+        need = state_nbytes(state) if state is not None else 0
+        headroom = memory_headroom(self._cgroup_root)
+        margin = async_mem_margin(self._env, headroom["limit"]) if headroom else 0
+        local = memory_short(need, headroom, margin)
+        if local:
+            mib = 1 << 20
+            print(f"rank {self.rank}: step {step}: async checkpoint needs {need / mib:.0f}MiB + margin "
+                  f"{margin / mib:.0f}MiB but only {headroom['free'] / mib:.0f}MiB free "
+                  f"(limit {headroom['limit'] / mib:.0f}MiB) -> sync save", flush=True)
+        (short,) = any_rank(dist, local)
+        return short
 
     def _saved(self, step: int) -> None:
         self.metrics.checkpoint(step)
