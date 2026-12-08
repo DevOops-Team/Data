@@ -96,6 +96,18 @@ def test_checkpoint_approved(conn, collector_conn):
     assert r[:4] == (1200, 4, 1500000000, 8123) and r[4].total_seconds() == 10
 
 
+def test_checkpoint_save_timing(conn, collector_conn):
+    # 사이드카가 trainer .done에서 읽은 저장 시간 (GPU-376): save_ms는 칸으로, save_blocking_ms는 사건 payload에만
+    run(collector_conn, [msg("checkpoint.approved", job_id="3f9a1c2e", generation=2, occurred_at="2026-11-16T10:05:00.000Z",
+                   payload={"step": 1200, "format": "fsdp-dcp", "world_size": 2,
+                            "manifest_key": "jobs/3f9a1c2e/gen-0002/step-00001200/manifest.json",
+                            "file_count": 3, "size_bytes": 1, "config_sha256": "9f2c",
+                            "save_ms": 9100, "save_blocking_ms": 420})])
+    assert one(conn, "SELECT save_ms FROM data.checkpoints") == (9100,)
+    assert one(conn, "SELECT (payload->>'save_blocking_ms')::int FROM data.events "
+                     "WHERE type = 'checkpoint.approved'") == (420,)
+
+
 def test_one_bad_record_does_not_block_batch(conn, collector_conn):
     # generation이 int 범위를 넘어 DB 오류 → 그 메시지만 event_rejects, 나머지는 저장
     big = msg("job.started", job_id="j", generation=10**12)

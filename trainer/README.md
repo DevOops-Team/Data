@@ -76,6 +76,14 @@ gradient accumulation · 옵티마이저 여러 개처럼 `fit()`이 못 하는 
 - 체크포인트 간격: config schema 4의 `checkpoint_policy.every_steps`가 0보다 크면 그 step마다 저장한다(GPU-298, 지금 Backend 기본 100). 0이면 원래대로 `interval_seconds`(Young/Daly)를 처음 `warmup_measure_steps` step의 시간으로 step 간격으로 바꾼다 (설계 문서 5절, `report()` 안)
 - 재개: ckpt-init이 승인본을 `/ckpt/step-N/`에 받고 `/ckpt/resume.json`을 남기면 그 step의 모델 · 옵티마이저(Adam 모멘트)를 불러와
   step N 다음부터 같은 데이터 순서로 이어 간다 (GPU-119). 옵티마이저는 `state`만 저장하고 `param_groups`(lr · betas 등)는 코드 · 스케줄이 정한다
+- 비동기 저장 (GPU-376, **기본 끔**): env `CKPT_ASYNC_SAVE=1`(또는 `Session(async_save=True)`)이면 `dcp.async_save`로 학습은 state_dict · CPU 복사(staging)까지만 멈추고 파일 쓰기는 뒤 스레드가 한다. DDP는 rank 0이 같은 `checkpoint.pt`를 뒤 스레드에서 `torch.save`
+  - 순서: `.done`은 저장 future가 **모든 rank에서** 끝난 뒤에만 쓴다 — `report()`의 STOP all_reduce에 "아직 저장 중" 칸을 같이 실어 모든 rank가 끝난 step에서 `.done`. 그 전에는 `.done`이 없어 사이드카가 덜 쓴 조각을 올리지 않는다 (manifest는 사이드카가 `.done` 뒤에 만든다)
+  - 겹침 금지: 다음 `save()` · `finish()` · `with` 정상 종료는 이전 저장이 끝나고 `.done`까지 쓴 뒤 진행. STOP · 예외로 끝나면 저장 스레드를 최대 600초 기다리되 `.done`은 안 쓴다 (다른 rank가 없을 수 있어 통신 없음). 어느 rank든 저장이 실패하면 모든 rank가 `.done` 없이 실패
+  - 저장 형식 · 불러오기는 동기와 같다 (같은 FileSystemWriter · `checkpoint.pt`). 끈 채 저장한 것 · 켠 채 저장한 것 서로 재개 가능
+  - torch 2.5.1의 `async_save`는 CPU 백엔드 그룹이 필요해서, 기본 그룹이 NCCL만이면 첫 저장 때 모든 rank가 gloo 그룹을 하나 더 만든다 (timeout 600초)
+  - 메모리: 저장이 끝날 때까지 이 rank의 모델 · 옵티마이저 조각 사본을 CPU에 하나 더 든다. fp32 + AdamW면 파라미터당 12바이트 → 135M 모델 약 1.6~1.7GB(2장이면 rank당 약 0.8GB). 겹침 금지라 한 번에 한 벌만
+- 저장 시간 기록 (GPU-376): `.done`에 `{"save_ms", "save_blocking_ms", "async"}` JSON. `save_ms` = 저장 시작 → 모든 조각을 다 씀, `save_blocking_ms` = 그중 학습이 멈춘 시간(이전 저장 대기 포함). 동기면 둘이 같다.
+  사이드카 rank 0이 `checkpoint.approved` payload에 실어 수집기가 `data.checkpoints.save_ms`에 넣는다 (`save_blocking_ms`는 `data.events.payload`에만)
 - 학습 지표 (GPU-96): 모든 rank가 `:8000/metrics`(env `METRICS_PORT`, 0이면 끔)로 8개를 연다 — 이름 · 라벨 · 버킷은 Monitoring 레포 `docs/training-metrics.md`.
   `train_step_seconds`(저장 전까지) · `train_data_wait_seconds` · `train_current_step` · `train_loss`(전체 rank 평균) · `train_loss_avg`(최근 100 step 이동평균, 학습 화면 그래프) · `train_stage` · `train_last_checkpoint_step`,
   `train_rank_compute_seconds` · `train_rank_comm_seconds`는 `PROFILE_EVERY`(기본 25) step마다 1 step만 torch.profiler로 (GPU에서만). JobSet: trainer `containerPort: 8000` + Pod `prometheus.io/*` 어노테이션
@@ -84,6 +92,7 @@ gradient accumulation · 옵티마이저 여러 개처럼 `fit()`이 못 하는 
 ## 확인
 
 - 테스트: `cd trainer && python3 -m unittest test_train.py` (torch 없이 순수 함수만, prometheus_client가 있으면 /metrics 노출까지)
+- 비동기 저장 테스트: `cd trainer && python3 -m unittest -v test_async_save.py` (CPU torch만, gloo 1 프로세스. torch가 없으면 건너뜀). 2 프로세스 재개 확인은 `CKPT_ASYNC_SAVE=1 python3 trainer/examples/resume_check.py`
 - 재개 확인: `python3 trainer/examples/resume_check.py` (torch만, CPU · gloo · 2 프로세스) — 공개 API `fit()` 그대로:
   끊김 없이 6 step = 3 step 저장 → 새로 불러와 3 step, FSDP · DDP 최종 가중치 차이 0 + 마지막 승인 · COMPLETED + loss 예외 → FAILED + 이유 + (Session) rank 0에만 STOP → 모든 rank Stopped · STOPPED, 마지막 승인 대기 중 STOP도 같음. torch 2.5.1(이미지와 같음) · 2.15에서 통과
 - CI: 이 레포 `.github/workflows/ci.yml` matrix `trainer`. `trainer/`가 바뀐 main push에서 이미지 push → `DEPLOY_IMAGES`에 trainer가 있으면 봇이 Gitops `onprem/platform/backend/overlays/onprem`의 `images:` digest 갱신 → Backend env `TRAINER_IMAGE`
