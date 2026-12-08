@@ -40,6 +40,15 @@ Kafka 토픽의 사건을 읽어 PostgreSQL `gpuf_data`의 `data` 스키마(`db/
 | `completed` | `job.completed` |
 | `failed` | `training_refusals` (사용자 코드 오류로 자동 복구 거절) |
 
+HOLD 관리 (`db/021_recovery_hold_views.sql`, GPU-379, 계약 Backend `docs/hold-kafka-contract.md`): Backend는 DynamoDB 대신 두 뷰를 `backend_ro`로 읽는다.
+
+| 뷰 | 원본 | 규칙 |
+|---|---|---|
+| `data.v_recovery_hold_state(source_event_id, snapshot)` | `recovery.state` (컨트롤러, `recovery.action`, 30초마다) | **events에 안 넣고** `data.recovery_hold_state`에 덮어씀. 큰 `stateVersion` 우선, 같은 버전은 `observedAt`만 갱신(스냅샷 내용 그대로), 옛 버전 무시. `sourceEventId` · `stateVersion`(양의 정수) · `observedAt`(시간대 포함)이 없으면 `event_rejects` |
+| `data.v_recovery_hold_requests(source_event_id, request_id, requested_at, request)` | `recovery.evidence_recheck_requested` (Backend) + `recovery.hold_recheck_result` (컨트롤러) · `recovery.evidence_recheck_result` (분류기) | events에 저장 후 뷰에서 묶음: request_id · source_event_id · job_id · generation 같음 (+ 컨트롤러 결과는 state_version · hold_recorded_at 같음). 결과가 먼저 와도 요청이 오면 묶임. `status.state` = published → accepted → consumed · rejected · expired (늦게 온 accepted는 종료 상태를 못 덮음), 분류기는 completed + retryable(no_evidence · lookup_failed) |
+
+이 HOLD 제어 사건들은 장애 화면 뷰 `v_ui_incident_events`에 나오지 않는다. 배포 순서: 021 + 수집기 → 컨트롤러 `hold_control` 켜기 (수집기보다 먼저 켜면 스냅샷이 events에 쌓임).
+
 화면용 뷰 `data.v_job_status` (`db/003_job_progress.sql`): 작업마다 최신 세대 1행 + `state`(PENDING · RUNNING · COMPLETED · FAILED · FENCED · STOPPED) · `recovery_count` · 진행률 · 마지막 **승인** 체크포인트(`last_approved_step`). 학습 실패 이유 한 줄은 `progress_error` (`db/005_progress_error.sql`, GPU-188).
 
 ## 환경 변수
@@ -48,7 +57,7 @@ Kafka 토픽의 사건을 읽어 PostgreSQL `gpuf_data`의 `data` 스키마(`db/
 |---|---|
 | `KAFKA_BOOTSTRAP` | (필수) 브로커 목록 `host:port,...` |
 | `KAFKA_GROUP` | `data-collector` |
-| `KAFKA_TOPICS` | `gpu.fault,recovery.action,job.lifecycle,monitoring.log` (`fault.injection`은 안 씀 — 주입은 CLI 수동, ADR-33) |
+| `KAFKA_TOPICS` | `gpu.fault,recovery.action,job.lifecycle,monitoring.log,recovery.evidence.request,recovery.evidence.result` (`fault.injection`은 안 씀 — 주입은 CLI 수동, ADR-33. `recovery.evidence.*`는 HOLD 재검토, GPU-379) |
 | `PGHOST` `PGPORT` `PGDATABASE` `PGUSER` `PGPASSWORD` `PGSSLMODE` | libpq 표준. `PGUSER=data_collector` (비밀번호는 Secret으로 주입) |
 
 ### DB 계정 (`db/002_roles.sql`)
