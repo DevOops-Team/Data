@@ -11,8 +11,14 @@
 -- recovery.state는 30초 하트비트라 events에 쌓지 않고 수집기가 recovery_hold_state에 덮어쓴다 (collector store.py).
 --   버전(stateVersion)이 큰 쪽이 이기고, 같은 버전은 observedAt만 새로 (스냅샷 내용은 그대로), 옛 버전은 무시.
 -- 요청 · 결과는 양이 적어 events에 그대로 두고 뷰에서 묶는다. 결과가 요청보다 먼저 와도 events에 남아 있다가 묶인다.
---   묶는 범위: request_id · source_event_id · job_id · generation 같음 + 컨트롤러 결과는 state_version · hold_recorded_at도 같음.
+--   묶는 범위: request_id · source_event_id · action · job_id · generation 같음 + 컨트롤러 결과는 state_version · hold_recorded_at도 같음.
 --   늦게 온 accepted는 consumed · rejected · expired를 덮지 못한다.
+-- 송이 확인 (12/8, Slack):
+--   action은 계약에 있는 둘만 유효 요청: recheck_after_repair → handler controller (결과 recovery.hold_recheck_result),
+--   recheck_fault → handler classifier (결과 recovery.evidence_recheck_result). 모르는 action은 뷰에 안 나온다.
+--   분류기 결과는 분류기 계약 칸(request_id · source_event_id · action · 봉투 job_id · generation)으로만 묶는다. 추정 칸 없음.
+--   status.outcome으로 「새 장애 사건이 나갔다(new_fault_event)」와 컨트롤러 진행 상태를 나눈다. 둘 다 복구 완료가 아니다.
+--   DynamoDB 원본이 사라져도 행을 지우거나 완료로 바꾸지 않는다 (DELETE · CASCADE 없음). 같은 버전 observedAt은 앞으로만.
 -- v_ui_incident_events(장애 화면)에서는 이 HOLD 제어 사건들을 뺀다 (계약: 일반 장애 목록에서 제외).
 
 SET search_path = data;
@@ -42,6 +48,7 @@ WITH req AS (                                           -- 같은 요청이 다�
   FROM events q
   WHERE q.type = 'recovery.evidence_recheck_requested'
     AND NULLIF(q.payload->>'source_event_id', '') IS NOT NULL AND NULLIF(q.payload->>'request_id', '') IS NOT NULL
+    AND q.payload->>'action' IN ('recheck_after_repair', 'recheck_fault')          -- 계약에 있는 action만 (송이 12/8)
   ORDER BY q.payload->>'source_event_id', q.payload->>'request_id', q.occurred_at, q.event_id
 )
 SELECT q.payload->>'source_event_id'                                      AS source_event_id,
@@ -59,10 +66,14 @@ SELECT q.payload->>'source_event_id'                                      AS sou
          'reasonCode',     q.payload->>'reason_code',
          'note',           q.payload->>'note',
          'expiresAt',      q.payload->'expires_at',
+         'action',         q.payload->>'action',
+         'handler',        CASE q.payload->>'action' WHEN 'recheck_after_repair' THEN 'controller' ELSE 'classifier' END,
          'status', jsonb_strip_nulls(jsonb_build_object(
             'requestId',  q.payload->>'request_id',
             'action',     q.payload->>'action',
+            'handler',    CASE q.payload->>'action' WHEN 'recheck_after_repair' THEN 'controller' ELSE 'classifier' END,
             'state',      COALESCE(r.state, 'published'),
+            'outcome',    r.outcome,                       -- new_fault_event · no_evidence · … / accepted · consumed · … (복구 완료 아님)
             'resultCode', r.result_code,
             'newEventId', r.new_event_id,
             'resultAt',   r.result_at,
@@ -72,19 +83,25 @@ LEFT JOIN LATERAL (
   SELECT CASE WHEN e.type = 'recovery.evidence_recheck_result' THEN 'completed'
               ELSE e.payload->>'request_state' END                        AS state,
          e.payload->>'result_code'                                        AS result_code,
+         CASE WHEN e.type = 'recovery.evidence_recheck_result'               -- 분류기: 새 gpu.fault를 냈다 ≠ 복구 완료
+              THEN CASE e.payload->>'result_code' WHEN 'published' THEN 'new_fault_event' ELSE e.payload->>'result_code' END
+              ELSE e.payload->>'request_state' END                        AS outcome,
          e.payload->>'new_event_id'                                       AS new_event_id,
          to_char(e.occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS result_at,
          CASE WHEN e.type = 'recovery.evidence_recheck_result'
               THEN e.payload->>'result_code' IN ('no_evidence', 'lookup_failed') END AS retryable
   FROM events e
-  WHERE e.type IN ('recovery.hold_recheck_result', 'recovery.evidence_recheck_result')
-    AND e.payload->>'request_id' = q.payload->>'request_id'
+  WHERE e.payload->>'request_id' = q.payload->>'request_id'
     AND e.payload->>'source_event_id' = q.payload->>'source_event_id'
+    AND e.payload->>'action' = q.payload->>'action'
     AND e.job_id IS NOT DISTINCT FROM q.job_id
     AND e.generation IS NOT DISTINCT FROM q.generation
-    AND (e.type <> 'recovery.hold_recheck_result'
-         OR (e.payload->>'state_version' IS NOT DISTINCT FROM q.payload->>'state_version'
-             AND e.payload->>'hold_recorded_at' IS NOT DISTINCT FROM q.payload->>'hold_recorded_at'))
+    AND (   (q.payload->>'action' = 'recheck_after_repair'                 -- 컨트롤러 결과만, 같은 HOLD 스냅샷
+             AND e.type = 'recovery.hold_recheck_result'
+             AND e.payload->>'state_version' IS NOT DISTINCT FROM q.payload->>'state_version'
+             AND e.payload->>'hold_recorded_at' IS NOT DISTINCT FROM q.payload->>'hold_recorded_at')
+         OR (q.payload->>'action' = 'recheck_fault'                        -- 분류기 결과만, 분류기 계약 칸으로만
+             AND e.type = 'recovery.evidence_recheck_result'))
   ORDER BY (e.type = 'recovery.hold_recheck_result' AND e.payload->>'request_state' = 'accepted'),  -- 종료 상태 먼저
            e.occurred_at DESC, e.event_id DESC
   LIMIT 1) r ON true;
