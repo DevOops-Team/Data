@@ -82,6 +82,10 @@ gradient accumulation · 옵티마이저 여러 개처럼 `fit()`이 못 하는 
   - 저장 형식 · 불러오기는 동기와 같다 (같은 FileSystemWriter · `checkpoint.pt`). 끈 채 저장한 것 · 켠 채 저장한 것 서로 재개 가능
   - torch 2.5.1의 `async_save`는 CPU 백엔드 그룹이 필요해서, 기본 그룹이 NCCL만이면 첫 저장 때 모든 rank가 gloo 그룹을 하나 더 만든다 (timeout 600초)
   - 메모리: 저장이 끝날 때까지 이 rank의 모델 · 옵티마이저 조각 사본을 CPU에 하나 더 든다. fp32 + AdamW면 파라미터당 12바이트 → 135M 모델 약 1.6~1.7GB(2장이면 rank당 약 0.8GB). 겹침 금지라 한 번에 한 벌만
+  - 켜는 법 (12/8 Backend 노찬경 합의): 잡 설정 config schema `checkpoint_policy.async_save`(bool, 기본 false)를 true로 제출하면 Backend가 trainer 컨테이너 env에 `CKPT_ASYNC_SAVE=1`을 넣는다. 당분간 화면에는 없고 API · 시험용. 잡마다 따로 켤 수 있어 같은 회차에서 동기 · 비동기 비교 가능
+  - **당분간 FSDP 잡만** (Backend가 막음): DDP는 rank 0이 모델 전체 사본을 CPU에 들어 큰 모델에서 OOM 위험이 커서, trainer 메모리 가드(아래)가 들어갈 때까지 비동기를 허용하지 않는다
+  - 메모리 한도: trainer Pod limit 14Gi(shm 2Gi 포함), g4dn.xlarge 노드 RAM 16GiB. 추가 CPU 사본 추정 — 135M FSDP 2장 rank당 약 0.8GB(문제없음) · 1.5B Full FSDP 2장 rank당 약 9GB(첫 저장에서 OOMKilled 가능) · DDP rank 0은 0.5B만 돼도 약 6GB
+  - 예정 (메모리 가드): 저장 직전 CPU 사본 크기와 cgroup 여유(`memory.max - memory.current`)를 비교해 모자라면 그 회차만 동기로 저장하고 로그를 남긴다. 들어가면 Backend의 FSDP 제한을 푼다
 - 저장 시간 기록 (GPU-376): `.done`에 `{"save_ms", "save_blocking_ms", "async"}` JSON. `save_ms` = 저장 시작 → 모든 조각을 다 씀, `save_blocking_ms` = 그중 학습이 멈춘 시간(이전 저장 대기 포함). 동기면 둘이 같다.
   사이드카 rank 0이 `checkpoint.approved` payload에 실어 수집기가 `data.checkpoints.save_ms`에 넣는다 (`save_blocking_ms`는 `data.events.payload`에만)
 - 학습 지표 (GPU-96): 모든 rank가 `:8000/metrics`(env `METRICS_PORT`, 0이면 끔)로 8개를 연다 — 이름 · 라벨 · 버킷은 Monitoring 레포 `docs/training-metrics.md`.
