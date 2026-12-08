@@ -82,6 +82,11 @@ HOLD 관리 (`db/021_recovery_hold_views.sql`, GPU-379, 계약 Backend `docs/hol
 
 주입(manual · event) 뒤 같은 노드에서 15분 안에 온 분류기 신호는 그 주입의 감지로 보고 따로 세지 않는다. 감지(`first_signal_at`) · 분류(`classified_at`)도 장애 시작 뒤 15분 안의 사건만 붙인다 — 창 밖이면 비워 둔다(같은 노드의 나중 장애가 엮이지 않게, GPU-269).
 
+장애 1건으로 묶는 규칙 (지금 기준, 018 · 019 · 022):
+- 자연 장애: 같은 작업 · 세대의 신호가 120초 안이면 한 장애(GPU-339). 앞 신호가 스팟 예고(`source = spot`)이고 같은 노드에서 5분 안에 온 노드 소실 신호도 같은 장애(GPU-370). 세대가 다르면 별개
+- 주입 장애: 감지 · 분류 · 복구 사건은 같은 작업의 **다음 주입 직전까지만** 찾는다(`next_injected_at`, GPU-375). 다음 주입 전까지 복구가 없으면 MTTR은 비움(NULL) — 뒤 주입의 복구를 빌려 오지 않음
+- 사이트 정상화 사건(`suggested_action: none` + `site_evidence.state: recovered`)은 장애로 세지 않는다(GPU-381). `category: network`(VPN 단절)는 장애 화면에서 platform
+
 ```sh
 # 주입 직후 (data_app, libpq 환경 변수). 시간대가 없으면 KST
 python -m collector.injection add --at "2026-11-20 14:03:21" --node ip-172-28-74-75.us-east-2.compute.internal \
@@ -122,7 +127,7 @@ python -m collector.measure --exp e2e-1117 --since 2026-11-17T09:00+09:00 --unti
 | `detect_s` · `classify_s` · `recover_s` | 그 작업 장애들의 `v_incidents` 평균. MTTD = detect, MTTR = classify + recover |
 | `lost_steps` | 세대 교체마다 (옛 세대 마지막 `job.progress` step − 재개에 쓴 승인 step) 합 |
 | `wait_s` | 첫 제출 → 첫 학습 시작 |
-| `ettr` | (할당 − 정지 − 재계산) ÷ 할당. 정지 = 장애 시작(주입 시각, 없으면 옛 세대 종료) → 새 세대 시작, 재계산 = 날아간 step × step 시간 |
+| `ettr` | (할당 − 정지 − 재계산) ÷ 할당. 정지 = 장애 시작(주입 시각, 없으면 옛 세대 종료) → 새 세대 시작, 재계산 = 날아간 step × step 시간. step 시간은 trainer가 `job.progress`에 보낸 `step_seconds`, 없으면(저장 간격 고정 잡) 같은 세대의 이어진 진행 보고 (시각 차 ÷ step 차) 중앙값 (GPU-371) |
 
 출력 JSON의 `summary`가 실험 단위 발표 지표 (장애 수로 가중한 MTTD · MTTR, 작업 평균 ETTR, 날아간 step 합).
 
