@@ -10,7 +10,9 @@ from typing import Any
 from psycopg import Cursor
 from psycopg.types.json import Jsonb
 
-from .envelope import Event, parse_ts
+from .envelope import Event, RejectError, parse_ts
+
+HOLD_STATE_TYPE = "recovery.state"      # GPU-379: events에 안 넣고 recovery_hold_state에 덮어씀 (db/021)
 
 END_REASONS = {
     "job.completed": "completed", "job.failed": "failed", "job.fenced": "fenced",
@@ -32,6 +34,37 @@ def insert_event(cur: Cursor, e: Event) -> bool:
            ON CONFLICT (event_id) DO NOTHING RETURNING 1""",
         (e.event_id, e.schema_version, e.type, e.topic, e.occurred_at, e.source, e.cluster, e.node,
          e.job_id, e.generation, Jsonb(e.payload), e.kafka_partition, e.kafka_offset),
+    )
+    return cur.fetchone() is not None
+
+
+def upsert_hold_state(cur: Cursor, e: Event) -> bool:
+    """recovery.state (컨트롤러 HOLD 상태 스냅샷, 30초마다) → data.recovery_hold_state 1행 (GPU-379, db/021).
+
+    Backend hold-kafka-contract.md: 큰 stateVersion이 이긴다. 같은 버전이면 observedAt이 더 새로울 때 그 칸만 바꾸고
+    스냅샷 내용은 그대로 둔다. 옛 버전 · 재전송은 아무것도 안 바뀐다. 반영했으면 True.
+    필수 칸이 없거나 틀리면 RejectError (→ event_rejects)."""
+    p = e.payload
+    sid, ver = p.get("sourceEventId"), p.get("stateVersion")
+    if not isinstance(sid, str) or not sid:
+        raise RejectError("recovery.state: sourceEventId 없음")
+    if type(ver) is not int or ver < 1:
+        raise RejectError("recovery.state: stateVersion이 양의 정수가 아님")
+    observed = parse_ts(p.get("observedAt"), "recovery.state observedAt")
+    cur.execute(
+        """INSERT INTO data.recovery_hold_state AS t (source_event_id, state_version, observed_at, snapshot, event_id)
+           VALUES (%(sid)s, %(ver)s, %(obs)s, %(snap)s, %(eid)s)
+           ON CONFLICT (source_event_id) DO UPDATE SET
+             snapshot      = CASE WHEN EXCLUDED.state_version > t.state_version THEN EXCLUDED.snapshot
+                                  ELSE jsonb_set(t.snapshot, '{observedAt}', EXCLUDED.snapshot->'observedAt') END,
+             state_version = EXCLUDED.state_version,
+             observed_at   = EXCLUDED.observed_at,
+             event_id      = EXCLUDED.event_id,
+             updated_at    = now()
+           WHERE EXCLUDED.state_version > t.state_version
+              OR (EXCLUDED.state_version = t.state_version AND EXCLUDED.observed_at > t.observed_at)
+           RETURNING 1""",
+        {"sid": sid, "ver": ver, "obs": observed, "snap": Jsonb(p), "eid": e.event_id},
     )
     return cur.fetchone() is not None
 

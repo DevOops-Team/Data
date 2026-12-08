@@ -137,6 +137,10 @@ def pg_dsn():
     with psycopg.connect(f"{base} user=data_app", autocommit=True) as c:
         c.execute(sql020)
         c.execute(sql020)                                        # 다시 실행해도 안전한지
+    sql021 = (ROOT / "db" / "021_recovery_hold_views.sql").read_text()
+    with psycopg.connect(f"{base} user=data_app", autocommit=True) as c:
+        c.execute(sql021)
+        c.execute(sql021)                                        # 다시 실행해도 안전한지
     yield {"owner": f"{base} user=data_app", "collector": f"{base} user=data_collector",
            "exporter": f"{base} user=postgres_exporter", "backend": f"{base} user=backend_ro",
            "grafana": f"{base} user=grafana_ro"}
@@ -150,7 +154,7 @@ def conn(pg_dsn):
     """결과 확인용 소유자(data_app) 연결. 테이블을 비우고 시작한다."""
     c = psycopg.connect(pg_dsn["owner"], autocommit=True)
     c.execute("TRUNCATE data.events, data.event_rejects, data.results, data.checkpoints, data.job_runs, "
-              "data.experiments, data.job_progress, data.injections CASCADE")
+              "data.experiments, data.job_progress, data.injections, data.recovery_hold_state CASCADE")
     yield c
     c.close()
 
