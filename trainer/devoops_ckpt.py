@@ -1034,7 +1034,7 @@ def _local_device():
 
 
 def fit(*, model, dataset, loss_fn, optimizer=None, lr_schedule=None, max_grad_norm: float | None = 1.0,
-        collate_fn=None, config: tuple[TrainConfig, str] | None = None, **session_kwargs):
+        collate_fn=None, num_workers: int = 0, config: tuple[TrainConfig, str] | None = None, **session_kwargs):
     """학습 전체를 돈다. 모든 rank에서 같은 인자로 부른다. 감싼 모델을 돌려준다.
 
     model         nn.Module, 또는 그걸 돌려주는 인자 없는 함수 (함수면 fit 안에서 만들어 실패가 FAILED로 남는다)
@@ -1044,6 +1044,7 @@ def fit(*, model, dataset, loss_fn, optimizer=None, lr_schedule=None, max_grad_n
     lr_schedule   lr_schedule(step, total) -> lr. 없으면 lr_at(warmup → cosine). None을 돌려주면 그 step은 안 바꿈
     max_grad_norm gradient clip. None이면 안 함
     collate_fn    DataLoader에 그대로
+    num_workers   DataLoader 워커 프로세스 수. 0이면 학습 프로세스가 직접 읽는다 (augmentation이 무거운 데이터셋용)
     config        (TrainConfig, cfg_hash). 없으면 load_config() (/code/config.json)
     session_kwargs Session에 그대로 (ckpt_dir · progress_file · generation · metrics_port · profile_every · env, 테스트용)
 
@@ -1079,7 +1080,7 @@ def fit(*, model, dataset, loss_fn, optimizer=None, lr_schedule=None, max_grad_n
 
             sampler = DistributedSampler(dataset, num_replicas=world, rank=rank, seed=cfg.seed, drop_last=True)
             loader = DataLoader(dataset, batch_size=cfg.batch_size_per_gpu, sampler=sampler, drop_last=True,
-                                collate_fn=collate_fn)
+                                collate_fn=collate_fn, num_workers=num_workers, pin_memory=num_workers > 0)
             steps_per_epoch = len(loader)
             if steps_per_epoch == 0:
                 raise SystemExit(f"{len(dataset)} samples is less than one batch per GPU "
