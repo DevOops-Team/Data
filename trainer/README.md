@@ -82,6 +82,7 @@ gradient accumulation · 옵티마이저 여러 개처럼 `fit()`이 못 하는 
   - 저장 형식 · 불러오기는 동기와 같다 (같은 FileSystemWriter · `checkpoint.pt`). 끈 채 저장한 것 · 켠 채 저장한 것 서로 재개 가능
   - torch 2.5.1의 `async_save`는 CPU 백엔드 그룹이 필요해서, 기본 그룹이 NCCL만이면 첫 저장 때 모든 rank가 gloo 그룹을 하나 더 만든다 (timeout 600초)
   - 메모리: 저장이 끝날 때까지 이 rank의 모델 · 옵티마이저 조각 사본을 CPU에 하나 더 든다. fp32 + AdamW면 파라미터당 12바이트 → 135M 모델 약 1.6~1.7GB(2장이면 rank당 약 0.8GB). 겹침 금지라 한 번에 한 벌만
+  - 메모리 가드 (GPU-382): 비동기 저장 직전에 이번 사본 크기(이 rank state_dict 텐서 바이트 합, DDP는 rank 0만)와 cgroup 여유(`memory.max` − (`memory.current` − `inactive_file`), v1은 `memory.limit_in_bytes` · `usage_in_bytes`)를 비교해, 사본 + 마진이 여유보다 크면 **그 회차만 동기 저장**. 한 rank라도 모자라면 all_reduce로 모든 rank가 같이 동기 (DCP 집단 통신 어긋남 방지). 모자란 rank는 `rank N: step S: async checkpoint needs …MiB + margin …MiB but only …MiB free (limit …MiB) -> sync save` 로그, `.done`에는 `"async": false, "async_fallback": "memory"`. 마진은 env `CKPT_ASYNC_MEM_MARGIN_MB`(MiB), 없으면 max(1GiB, 한도의 10%) — 14Gi Pod면 1.4GiB. 한도가 없거나("max") 못 읽으면 가드 없이 비동기
 - 저장 시간 기록 (GPU-376): `.done`에 `{"save_ms", "save_blocking_ms", "async"}` JSON. `save_ms` = 저장 시작 → 모든 조각을 다 씀, `save_blocking_ms` = 그중 학습이 멈춘 시간(이전 저장 대기 포함). 동기면 둘이 같다.
   사이드카 rank 0이 `checkpoint.approved` payload에 실어 수집기가 `data.checkpoints.save_ms`에 넣는다 (`save_blocking_ms`는 `data.events.payload`에만)
 - 학습 지표 (GPU-96): 모든 rank가 `:8000/metrics`(env `METRICS_PORT`, 0이면 끔)로 8개를 연다 — 이름 · 라벨 · 버킷은 Monitoring 레포 `docs/training-metrics.md`.

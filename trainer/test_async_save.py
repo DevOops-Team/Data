@@ -304,5 +304,125 @@ class Helpers(unittest.TestCase):
         self.assertEqual(fake.new_group.call_args.kwargs["backend"], "gloo")
 
 
+def fake_cgroup(root, *, v2=True, limit=None, usage=0, inactive=0):
+    """cgroup 메모리 파일 대역 (GPU-382). limit None이면 무제한("max" · v1 큰 값)."""
+    if v2:
+        files = {"memory.max": "max" if limit is None else str(limit), "memory.current": str(usage),
+                 "memory.stat": f"anon 1\ninactive_file {inactive}\nactive_file 5\n"}
+    else:
+        os.makedirs(os.path.join(root, "memory"), exist_ok=True)
+        files = {"memory/memory.limit_in_bytes": str(9223372036854771712 if limit is None else limit),
+                 "memory/memory.usage_in_bytes": str(usage),
+                 "memory/memory.stat": f"cache 3\ntotal_inactive_file {inactive}\n"}
+    for name, text in files.items():
+        with open(os.path.join(root, name), "w") as f:
+            f.write(text + "\n")
+    return root
+
+
+class MemoryGuardHelpers(unittest.TestCase):
+    """메모리 가드 (GPU-382): cgroup 읽기 · 마진 · 판단 (torch 불필요)."""
+
+    def test_cgroup_v2_subtracts_inactive_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            fake_cgroup(root, limit=14 * ckpt.GIB, usage=10 * ckpt.GIB, inactive=2 * ckpt.GIB)
+            self.assertEqual(ckpt.memory_headroom(root), {"limit": 14 * ckpt.GIB, "free": 6 * ckpt.GIB})
+
+    def test_cgroup_v1_and_unlimited(self):
+        with tempfile.TemporaryDirectory() as root:
+            fake_cgroup(root, v2=False, limit=8 * ckpt.GIB, usage=3 * ckpt.GIB, inactive=ckpt.GIB)
+            self.assertEqual(ckpt.memory_headroom(root), {"limit": 8 * ckpt.GIB, "free": 6 * ckpt.GIB})
+        for v2 in (True, False):
+            with tempfile.TemporaryDirectory() as root:
+                fake_cgroup(root, v2=v2, limit=None, usage=5)
+                self.assertIsNone(ckpt.memory_headroom(root), v2)
+        with tempfile.TemporaryDirectory() as root:
+            self.assertIsNone(ckpt.memory_headroom(root))                 # 파일 없음 → 가드 안 함
+
+    def test_margin_default_and_env(self):
+        self.assertEqual(ckpt.async_mem_margin({}, 4 * ckpt.GIB), ckpt.GIB)            # 최소 1GiB
+        self.assertEqual(ckpt.async_mem_margin({}, 20 * ckpt.GIB), 2 * ckpt.GIB)       # 한도의 10%
+        self.assertEqual(ckpt.async_mem_margin({ckpt.ASYNC_MEM_MARGIN_ENV: "512"}, 20 * ckpt.GIB), 512 << 20)
+        self.assertEqual(ckpt.async_mem_margin({ckpt.ASYNC_MEM_MARGIN_ENV: "x"}, 4 * ckpt.GIB), ckpt.GIB)
+
+    def test_short_decision(self):
+        room = {"limit": 14 * ckpt.GIB, "free": 4 * ckpt.GIB}
+        self.assertFalse(ckpt.memory_short(2 * ckpt.GIB, room, ckpt.GIB))
+        self.assertTrue(ckpt.memory_short(3 * ckpt.GIB + 1, room, ckpt.GIB))
+        self.assertFalse(ckpt.memory_short(100 * ckpt.GIB, None, ckpt.GIB))          # 한도 모름 → 비동기 그대로
+
+
+@unittest.skipUnless(HAVE_TORCH, "torch 없음 (trainer 이미지에는 있음)")
+class MemoryGuard(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = os.path.join(self._tmp.name, "ckpt")
+        self.cg = os.path.join(self._tmp.name, "cg")
+        os.makedirs(self.root)
+        os.makedirs(self.cg)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def guarded(self, mode="fsdp", **cg):
+        fake_cgroup(self.cg, **cg)
+        return ckpt.Session(mode=mode, total_steps=10, cfg_hash="cfg", ckpt_dir=self.root, progress_file="",
+                            generation=1, metrics_port=0, async_save=True,
+                            env={ckpt.CGROUP_ROOT_ENV: self.cg, ckpt.ASYNC_MEM_MARGIN_ENV: "0"})
+
+    def test_state_nbytes_counts_tensors_only(self):
+        model, opt = fsdp_model()
+        state = ckpt.fsdp_state(3, model, opt, "cfg")
+        n = ckpt.state_nbytes(state)
+        params = sum(p.numel() for p in model.parameters()) * 4                 # fp32 1 프로세스: 조각 = 전체
+        self.assertGreaterEqual(n, 3 * params)                                  # 모델 + Adam 모멘트 2개
+        self.assertEqual(n, ckpt.state_nbytes(ckpt.stage_to_cpu(state)))       # 복사본 크기와 같다
+        self.assertEqual(ckpt.state_nbytes({"a": torch.ones(4), "b": [torch.ones(2, dtype=torch.float64)], "c": 1}),
+                         4 * 4 + 2 * 8)
+
+    def test_not_enough_memory_saves_sync_and_marks_done(self):
+        model, opt = fsdp_model()
+        with mock.patch.object(dcp, "async_save", side_effect=AssertionError("async used")), \
+                mock.patch("builtins.print") as out, \
+                self.guarded(limit=1000, usage=990) as s:                    # 여유 10바이트
+            s.save(model, opt, 3)
+            self.assertIsNone(s._pending)
+            self.assertEqual(s.last_saved, 3)
+            done = read_done(self.root, 3)
+        self.assertEqual((done["async"], done["async_fallback"]), (False, "memory"))
+        self.assertTrue(any("-> sync save" in str(c) for c in out.call_args_list))
+        fresh, fresh_opt = fsdp_model()                                     # 전환된 체크포인트도 기존 load로
+        ckpt.load_fsdp(fresh, fresh_opt, os.path.join(self.root, ckpt.step_name(3)))
+
+    def test_enough_memory_stays_async(self):
+        model, opt = fsdp_model()
+        with self.guarded(limit=64 * ckpt.GIB, usage=ckpt.GIB) as s:
+            s.save(model, opt, 3)
+            self.assertIsNotNone(s._pending)
+            s._pending.future.result(timeout=30)
+            s.report(4, 0.5)
+        done = read_done(self.root, 3)
+        self.assertTrue(done["async"])
+        self.assertNotIn("async_fallback", done)
+
+    def test_any_rank_short_makes_every_rank_sync(self):
+        model, opt = fsdp_model()
+        with mock.patch.object(ckpt, "any_rank", return_value=[True]) as agreed, \
+                mock.patch.object(dcp, "async_save", side_effect=AssertionError("async used")), \
+                self.guarded(limit=64 * ckpt.GIB, usage=ckpt.GIB) as s:     # 이 rank는 여유 → 다른 rank가 모자람
+            s.save(model, opt, 3)
+            self.assertIsNone(s._pending)
+            self.assertIs(agreed.call_args.args[1], False)                 # 이 rank 값은 False로 냄
+        self.assertEqual(read_done(self.root, 3)["async_fallback"], "memory")
+
+    def test_ddp_other_ranks_need_nothing(self):
+        model, opt = ddp_model()
+        s = self.guarded(mode="ddp", limit=1000, usage=990)
+        s.rank = 1
+        self.assertIsNone(s._async_state(model, opt, 3))
+        with mock.patch.object(ckpt, "any_rank", side_effect=lambda d, f: [f]):
+            self.assertFalse(s._memory_short(None, 3))
+
+
 if __name__ == "__main__":
     unittest.main()
