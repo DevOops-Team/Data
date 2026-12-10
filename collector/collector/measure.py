@@ -16,7 +16,9 @@
     마지막 step은 job.progress 사건(최소 30초 간격)이라 실제보다 조금 작을 수 있다
   - wait_s: 첫 제출 → 첫 학습 시작 (큐 대기)
   - ettr: (할당 − 정지 − 재계산) ÷ 할당. 할당 = 첫 시작 → 마지막 종료, 정지 = 세대가 바뀔 때마다 장애 시작
-    → 새 세대 시작, 재계산 = 날아간 step × step 시간. 아직 안 끝난 작업은 비움
+    → 새 세대가 실제로 학습을 다시 진행한 첫 시각 (승인본 다음 step의 첫 job.progress RUNNING, v_incidents.resumed_at과
+    같은 기준 · ADR-48. 없으면 job.resumed, 그것도 없으면 새 세대 시작), 재계산 = 날아간 step × step 시간.
+    아직 안 끝난 작업은 비움. 새 세대 시작(Pod Ready)에서 끊으면 승인본 받기 · 상태 불러오기가 빠져 ETTR이 높게 나왔다 (GPU-404)
   - 장애 시작(v_incidents.injected_at, db/007): 수동 주입 기록(data.injections, python -m collector.injection add) →
     옛 fault.injected 사건 → 둘 다 없으면 분류기 첫 신호의 payload.ts (GPU-239), 단 그보다 이른 같은 세대의 실패
     증거(job.failed · job.init_failed · job.progress FAILED/STOPPED)가 있으면 그 시각 (db/011, GPU-316). 장애 기록이 없으면 옛 세대 종료부터
@@ -29,7 +31,7 @@ import sys
 from dataclasses import asdict, dataclass
 from datetime import datetime
 
-CALC_VERSION = "measure-v2 (2026-11-20)"   # v2: 장애 시작 = 수동 기록 · 분류기 payload.ts (db/007, GPU-239)
+CALC_VERSION = "measure-v3 (2026-12-10)"   # v3: 정지 끝 = 새 세대 첫 진행 step (GPU-404). v2: 장애 시작 = 수동 기록 · payload.ts (GPU-239)
 
 
 @dataclass
@@ -94,9 +96,17 @@ def compute_job(cur, job_id: str) -> JobResult | None:
             lost_known = False
         else:
             lost += max(0, last - resume)
-        # 정지: 이 세대 교체를 일으킨 장애의 시작(v_incidents.injected_at) → 새 세대 시작. 장애 기록이 없으면 옛 세대 종료부터
+        # 정지: 이 세대 교체를 일으킨 장애의 시작(v_incidents.injected_at) → 새 세대가 학습을 다시 진행한 첫 시각.
+        # 장애 기록이 없으면 옛 세대 종료부터. 끝은 승인본 다음 step의 첫 RUNNING 보고 → job.resumed → 새 세대 시작 (GPU-404)
         fault = [i[0] for i in inc if prev[2] is not None and start_next is not None and prev[2] <= i[0] <= start_next]
-        gap = _secs(fault[-1] if fault else prev[3], start_next)
+        back = cur.execute(
+            "SELECT COALESCE("
+            " (SELECT min(occurred_at) FROM data.events WHERE type = 'job.progress' AND job_id = %s AND generation = %s"
+            "    AND payload->>'status' = 'RUNNING' AND (payload->>'step')::bigint > %s),"
+            " (SELECT min(occurred_at) FROM data.events WHERE type = 'job.resumed' AND job_id = %s AND generation = %s))",
+            (job_id, nxt[0], resume, job_id, nxt[0])).fetchone()[0]
+        end = back if back is not None and (start_next is None or back >= start_next) else start_next
+        gap = _secs(fault[-1] if fault else prev[3], end)
         if gap is not None:
             downtime += max(0.0, gap)
 

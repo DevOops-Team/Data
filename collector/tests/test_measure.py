@@ -11,12 +11,12 @@ from collector import measure
 _n = {"off": 0}
 
 
-def event(conn, type_, at, *, job=None, gen=None, node=None, payload=None):
+def event(conn, type_, at, *, job=None, gen=None, node=None, payload=None, eid=None):
     _n["off"] += 1
     conn.execute(
         "INSERT INTO data.events (event_id, schema_version, type, topic, occurred_at, node, job_id, generation, payload, "
         "kafka_partition, kafka_offset) VALUES (%s,1,%s,'t',%s,%s,%s,%s,%s,0,%s)",
-        (f"e{_n['off']}", type_, at, node, job, gen, json.dumps(payload or {}), _n["off"]))
+        (eid or f"e{_n['off']}", type_, at, node, job, gen, json.dumps(payload or {}), _n["off"]))
 
 
 def run_row(conn, job, gen, submitted, started, ended, reason):
@@ -95,6 +95,36 @@ def test_step_seconds_estimated_from_progress_when_not_reported(conn):
     assert r.lost_steps == 100
     assert r.recompute_s == pytest.approx(120.0)
     assert r.ettr == pytest.approx((2340 - 240 - 120) / 2340, abs=1e-4)
+
+
+def test_downtime_ends_at_first_progress_after_resume_not_pod_ready(conn):
+    """Pod Ready(10:23) 뒤 승인본 받기 · 불러오기로 첫 step이 10:23:40 → 정지는 10:19 → 10:23:40 = 280초 (GPU-404)."""
+    run_row(conn, "P", 1, T("00:00"), T("01:00"), T("20:00"), "fenced")
+    run_row(conn, "P", 2, T("20:30"), T("23:00"), T("40:00"), "completed")
+    ckpt(conn, "P", 1, 400, T("15:00"))
+    for step, at in ((400, "15:00"), (500, "18:30")):
+        event(conn, "job.progress", T(at), job="P", gen=1, payload={"step": step, "step_seconds": 1.2})
+    event(conn, "fault.injected", T("19:00"), job="P", node="n1")
+    event(conn, "fault.detected", T("19:30"), job="P", node="n1", payload={"ts": T("19:10")})
+    event(conn, "job.resumed", T("23:00"), job="P", gen=2)                                   # Pod 전부 Ready
+    event(conn, "job.progress", T("23:20"), job="P", gen=2, payload={"status": "RUNNING", "step": 400})   # 승인 step 그대로 = 아직
+    event(conn, "job.progress", T("23:40"), job="P", gen=2, payload={"status": "RUNNING", "step": 401})
+    r = measure.compute_job(conn.cursor(), "P")
+    assert r.downtime_s == 280.0
+    assert r.ettr == pytest.approx((2340 - 280 - 120) / 2340, abs=1e-4)
+
+
+def test_downtime_falls_back_to_resumed_then_start(conn):
+    """진행 보고가 없으면 job.resumed, 그것도 없으면 새 세대 시작(지금까지 방식)."""
+    run_row(conn, "B", 1, T("00:00"), T("01:00"), T("20:00"), "fenced")
+    run_row(conn, "B", 2, T("20:30"), T("22:00"), T("40:00"), "completed")
+    ckpt(conn, "B", 1, 400, T("15:00"))
+    event(conn, "job.progress", T("18:30"), job="B", gen=1, payload={"step": 500, "step_seconds": 1.2})
+    event(conn, "fault.injected", T("19:00"), job="B", node="n1")
+    event(conn, "fault.detected", T("19:30"), job="B", node="n1", payload={"ts": T("19:10")})
+    assert measure.compute_job(conn.cursor(), "B").downtime_s == 180.0                     # 시작 10:22까지
+    event(conn, "job.resumed", T("23:00"), job="B", gen=2)
+    assert measure.compute_job(conn.cursor(), "B").downtime_s == 240.0                     # job.resumed 10:23까지
 
 
 def test_reported_step_seconds_wins_over_estimate(scenario):
@@ -409,6 +439,57 @@ def test_grafana_can_read_phases(pg_dsn, scenario):
         assert float(g.execute("SELECT mttr_s FROM data.v_incident_phases").fetchone()[0]) == 240.0
 
 
+# ---- 대피 판단: job.fenced 또는 다음 제출 recovery_id → spot · node 장애 (GPU-386, db/024) ----
+
+S = "2026-12-08T10:{}+09:00".format
+EVAC = "SELECT evacuated, evac_end_at, evac_end_source, fenced_at FROM data.v_incident_phases ORDER BY injected_at"
+
+
+def _spot_evacuation(conn, job, gen, *, notice, detected, end_type, end_at, submitted, eid, rid=None):
+    """7866b5bd처럼: 스팟 예고 → 분류(evacuate_preemptive) → 옛 세대 끝(fenced 또는 failed) → 다음 세대가 recovery_id로 제출."""
+    event(conn, "job.progress", S(notice), job=job, gen=gen, payload={"status": "RUNNING", "step": 120 * gen})
+    event(conn, "fault.detected", S(detected), job=job, gen=gen, node=f"n{gen}", eid=eid,
+          payload={"ts": S(notice), "source": "spot", "suggested_action": "evacuate_preemptive", "dedup_key": eid})
+    event(conn, end_type, S(end_at), job=job, gen=gen)
+    event(conn, "job.submitted", S(submitted), job=job, gen=gen + 1, payload={"recovery_id": rid or eid})
+
+
+def test_spot_evacuation_counts_with_fenced_or_failed_end(conn):
+    """세대 1은 컨트롤러 삭제가 먼저(job.fenced), 세대 2는 노드그룹 비우기가 먼저(job.failed). 둘 다 대피, 장애는 1건씩."""
+    ckpt(conn, "SP", 1, 100, S("05:00"))
+    _spot_evacuation(conn, "SP", 1, notice="11:50", detected="12:19", end_type="job.fenced", end_at="12:45",
+                     submitted="13:18", eid="spot-g1")
+    _spot_evacuation(conn, "SP", 2, notice="19:59", detected="20:34", end_type="job.failed", end_at="21:02",
+                     submitted="22:15", eid="spot-g2")
+    assert conn.execute("SELECT count(*) FROM data.v_incidents").fetchone()[0] == 2       # job.failed로 장애가 더 생기지 않음
+    rows = conn.execute(EVAC).fetchall()
+    assert rows[0] == (True, datetime.fromisoformat(S("12:45")), "job.fenced", datetime.fromisoformat(S("12:45")))
+    assert rows[1] == (True, datetime.fromisoformat(S("21:02")), "job.failed", None)    # fenced_at은 비고 대피 끝은 실패 시각
+
+
+def test_failed_end_without_spot_recovery_id_is_not_evacuation(conn):
+    """다음 제출의 recovery_id가 이 장애가 아니면(예: 앱 오류 제자리 재시작) 대피로 보지 않는다."""
+    _spot_evacuation(conn, "AP", 1, notice="19:59", detected="20:34", end_type="job.failed", end_at="21:02",
+                     submitted="22:15", eid="spot-x", rid="other-fault")
+    assert conn.execute(EVAC).fetchall() == [(False, None, None, None)]
+
+
+def test_recovery_id_of_pod_fault_is_not_evacuation(conn):
+    """recovery_id가 pod 장애(restart_in_place)를 가리키면 대피가 아니다 — spot · node만."""
+    event(conn, "job.progress", S("19:00"), job="PD", gen=1, payload={"status": "RUNNING", "step": 10})
+    event(conn, "fault.detected", S("20:00"), job="PD", gen=1, node="n1", eid="pod-1",
+          payload={"ts": S("19:50"), "source": "pod", "suggested_action": "restart_in_place", "dedup_key": "pod-1"})
+    event(conn, "job.failed", S("20:10"), job="PD", gen=1)
+    event(conn, "job.submitted", S("21:00"), job="PD", gen=2, payload={"recovery_id": "pod-1"})
+    assert conn.execute(EVAC).fetchall() == [(False, None, None, None)]
+
+
+def test_evacuation_columns_keep_existing_phases(scenario):
+    _phase_events(scenario)
+    assert _phases(scenario) == [20.0, 10.0, 20.0, 5.0, 155.0, 0.0, 30.0, 240.0]          # 015 구간 값 그대로
+    assert scenario.execute(EVAC).fetchone()[:3] == (True, datetime.fromisoformat(T("19:50")), "job.fenced")
+
+
 # ---- 주입 장애의 사건은 같은 작업의 다음 주입 전까지 (GPU-375, db/019) ----
 
 D = "2026-12-03T{}+09:00".format
@@ -474,3 +555,38 @@ def test_simultaneous_injections_of_other_jobs_do_not_bound_each_other(conn):
     rows = conn.execute(INC).fetchall()
     assert [(r[7], _f(r[2]), _f(r[3]), r[6]) for r in rows] == [
         ("X", 84.0, 180.0, None), ("Y", 84.0, 180.0, None), ("Z", None, None, None)]
+
+
+# ---- 작업 ID 없는 주입은 같은 노드의 다음 주입 전까지 (GPU-406, db/025) ----
+
+def test_injection_without_job_is_bounded_by_next_injection_on_same_node(conn):
+    """학습 없는 노드 종료 시험처럼 --job 없이 같은 노드에 두 번 주입: 앞 주입이 뒤 주입의 감지를 가져가지 않는다."""
+    _inject(conn, "13:50:46", "nq", None)
+    _inject(conn, "14:10:00", "nq", None)
+    event(conn, "fault.detected", D("14:11:00"), node="nq", payload={"ts": D("14:10:30"), "dedup_key": "q2"})
+    rows = conn.execute(INC).fetchall()
+    assert len(rows) == 2 and [r[0] for r in rows] == ["manual", "manual"]
+    first, second = rows
+    assert first[1] is None and first[6] == datetime.fromisoformat(D("14:10:00"))   # 감지 없음, 상한 = 둘째 주입
+    assert _f(second[1]) == 60.0 and second[6] is None                               # 둘째가 감지 14:11을 가져감
+
+
+def test_injection_without_job_ignores_other_nodes(conn):
+    """작업 ID 없는 주입의 상한은 같은 노드만 — 다른 노드 주입은 상한이 아니다."""
+    _inject(conn, "13:50:00", "na", None)
+    _inject(conn, "13:51:00", "nb", None)
+    event(conn, "fault.detected", D("13:52:00"), node="na", payload={"ts": D("13:51:30"), "dedup_key": "a"})
+    first = conn.execute(INC).fetchall()[0]
+    assert _f(first[1]) == 120.0 and first[6] is None
+
+
+def test_injection_cli_warns_without_job(conn, capsys, monkeypatch):
+    from collector import injection
+    import psycopg
+
+    class _Keep:                                   # main()의 with 블록이 fixture 연결을 닫지 않게
+        def __enter__(self): return conn
+        def __exit__(self, *exc): return False
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **k: _Keep())
+    assert injection.main(["add", "--at", "2026-12-03 13:50:46", "--node", "nq", "--kind", "other"]) == 0
+    assert "--job 없음" in capsys.readouterr().err
