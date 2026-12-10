@@ -43,7 +43,8 @@ trainer 이미지에 들어 있다 (/opt/train, PYTHONPATH). 안 써도 되지�
   - 저장: CKPT_DIR/step-XXXXXXXX/에 모든 rank가 쓴 뒤 step-XXXXXXXX.done을 마지막에. 빈 파일이어도 되고,
     이 라이브러리는 저장 시간 JSON {"save_ms", "save_blocking_ms", "async"}을 넣는다 (GPU-376, write_done)
   - 비동기 저장(env CKPT_ASYNC_SAVE=1 또는 Session(async_save=True), 기본 끔): 쓰기는 뒤 스레드, .done은 모든 rank의
-    쓰기가 끝난 뒤에만. 다음 저장 · finish()는 이전 저장을 기다린다
+    쓰기가 끝난 뒤에만. 다음 저장 · finish()는 이전 저장을 기다린다. STOP · 예외로 끝나면 진행 중 저장은
+    env CKPT_ABANDON_WAIT_S(기본 5초)만 기다리고 .done 없이 버린다 (안 끝났으면 진행률을 쓰고 바로 종료, GPU-387)
   - 끝: 마지막 저장의 step-XXXXXXXX.approved가 생길 때까지 기다린 뒤 종료
   - 진행률(선택): rank 0이 PROGRESS_FILE에 JSON (step · total_steps · loss · status · error)
   - 중단: 어느 rank든 CKPT_DIR/STOP이 생기면 모든 rank가 같은 step에서 저장 없이 끝낸다 (진행률 STOPPED, 종료 코드 1).
@@ -61,6 +62,8 @@ import hashlib
 import json
 import math
 import os
+import sys
+import threading
 import time
 from dataclasses import dataclass, fields
 
@@ -568,6 +571,17 @@ def save_checkpoint(mode, step, model, optimizer, cfg_hash, rank, ckpt_dir, keys
 # 메모리: 이 rank의 모델 · 옵티마이저 조각 하나만큼 CPU 메모리를 더 쓴다 (저장이 끝나면 놓음).
 ASYNC_SAVE_ENV = "CKPT_ASYNC_SAVE"       # "1"이면 켬. 기본 끔 (EKS 시험 뒤 켠다)
 ASYNC_SAVE_TIMEOUT = 600.0               # 초. 저장 스레드 대기 · 저장용 gloo 그룹 timeout 상한
+ABANDON_WAIT_ENV = "CKPT_ABANDON_WAIT_S"  # STOP · 예외로 끝날 때 진행 중 저장을 기다리는 상한 (초, 0 = 안 기다림)
+ABANDON_WAIT_DEFAULT = 5.0               # 이 저장은 .done을 안 쓰므로 버려진다 → 오래 기다릴 이유가 없다 (GPU-387)
+
+
+def abandon_wait_seconds(env=None) -> float:
+    """env CKPT_ABANDON_WAIT_S (초). 없거나 잘못된 값이면 5초, 음수는 0."""
+    raw = (os.environ if env is None else env).get(ABANDON_WAIT_ENV, "")
+    try:
+        return max(0.0, float(raw)) if raw.strip() else ABANDON_WAIT_DEFAULT
+    except ValueError:
+        return ABANDON_WAIT_DEFAULT
 
 
 def async_save_enabled(env) -> bool:
@@ -710,7 +724,7 @@ def start_async_save(mode, step, model, optimizer, cfg_hash, rank, ckpt_dir, key
                      artifacts=None, total=0, started=None, state=None) -> PendingSave:
     """state_dict를 CPU로 복사하고 쓰기는 뒤 스레드에 맡긴다. .done은 쓰지 않는다 (complete에서).
     state: 이미 만든 fsdp_state · ddp_state (메모리 가드가 크기를 재려고 먼저 만든 것, GPU-382). 없으면 여기서 만든다."""
-    from concurrent.futures import Future, ThreadPoolExecutor
+    from concurrent.futures import Future
 
     started = time.perf_counter() if started is None else started
     step_dir = os.path.join(ckpt_dir, step_name(step))
@@ -725,9 +739,17 @@ def start_async_save(mode, step, model, optimizer, cfg_hash, rank, ckpt_dir, key
         import torch
 
         staged = stage_to_cpu(state if state is not None else ddp_state(step, model, optimizer, cfg_hash, keys))
-        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ckpt-save")
-        future = pool.submit(torch.save, staged, os.path.join(step_dir, "checkpoint.pt"))
-        future.add_done_callback(lambda _: pool.shutdown(wait=False))
+        future = Future()
+
+        def _write():
+            try:
+                torch.save(staged, os.path.join(step_dir, "checkpoint.pt"))
+            except BaseException as e:  # noqa: BLE001 — 실패는 future로 넘겨 complete에서 처리
+                future.set_exception(e)
+            else:
+                future.set_result(None)
+        # daemon: STOP · 예외로 버린 저장이 프로세스 종료를 붙잡지 않게 (ThreadPoolExecutor는 종료 때 join, GPU-387)
+        threading.Thread(target=_write, name="ckpt-save", daemon=True).start()
     else:                                                 # DDP: rank 0만 쓴다
         future = Future()
         future.set_result(None)
@@ -824,13 +846,24 @@ class Session:
             except BaseException as e:
                 self.progress.write(status="FAILED", error=error_line(e))
                 raise
-        elif exc is not None:                                   # STOP · 예외: 다른 rank가 없을 수 있어 통신 없이 정리
-            self._abandon_pending()
+        still_running = False
+        if exc is not None:                                     # STOP · 예외: 다른 rank가 없을 수 있어 통신 없이 정리
+            still_running = self._abandon_pending()
         if isinstance(exc, Stopped):
             self.progress.write(status="STOPPED")
         elif exc is not None:
             self.progress.write(status="FAILED", error=error_line(exc))
+        if still_running:
+            # 버린 저장의 쓰기 스레드(dcp.async_save 내부 등)가 인터프리터 종료를 붙잡지 않게 바로 끝낸다.
+            # 진행률(STOPPED · FAILED)은 위에서 이미 썼다. 종료 코드는 예외로 끝났을 때와 같게 (GPU-387)
+            code = exc.code if isinstance(exc, SystemExit) and isinstance(exc.code, int) else 1
+            print(f"rank {self.rank}: exiting now ({error_line(exc)}), "
+                  f"exit code {code}", file=sys.stderr, flush=True)
+            sys.stdout.flush()
+            self._hard_exit(code)
         return False                                            # 예외는 그대로 올려 보낸다 (종료 코드 유지)
+
+    _hard_exit = staticmethod(os._exit)                         # 시험에서 바꿔 끼운다
 
     # ---------- 재개 ----------
     def load(self, model, optimizer, device=None) -> int:
@@ -1016,17 +1049,24 @@ class Session:
             print(f"step {p.step}: saved {step_name(p.step)} in {done_at - p.started:.1f}s "
                   f"(training paused {p.blocking:.1f}s)", flush=True)
 
-    def _abandon_pending(self) -> None:
-        """STOP · 예외로 끝날 때: 저장 스레드가 끝나길 잠시 기다리되 .done은 쓰지 않는다 (통신 없음).
-        .done이 없으면 사이드카는 그 step을 올리지 않으므로 덜 쓴 조각이 업로드 · 승인되지 않는다."""
+    def _abandon_pending(self) -> bool:
+        """STOP · 예외로 끝날 때: 저장 스레드를 짧게만(env CKPT_ABANDON_WAIT_S, 기본 5초) 기다리고 .done은 쓰지 않는다
+        (통신 없음). .done이 없으면 사이드카는 그 step을 올리지 않으므로 덜 쓴 조각이 업로드 · 승인되지 않는다.
+        어차피 버리는 저장이라 오래 기다리면 Pod 종료 · 대피만 늦어진다 (스팟 예고 ~2분, GPU-387).
+        상한까지 안 끝났으면 True (저장 스레드가 아직 돈다)."""
         from concurrent.futures import wait
 
         p, self._pending = self._pending, None
         if p is None:
-            return
-        finished, _ = wait([p.future], timeout=ASYNC_SAVE_TIMEOUT)
-        state = "finished" if finished else "still running"
-        print(f"rank {self.rank}: dropped background save of {step_name(p.step)} ({state}, no .done)", flush=True)
+            return False
+        bound = abandon_wait_seconds()
+        t0 = time.perf_counter()
+        running = (not wait([p.future], timeout=bound)[0]) if bound > 0 else not p.future.done()
+        state = "still running" if running else "finished"
+        print(f"rank {self.rank}: dropped background save of {step_name(p.step)} ({state} after "
+              f"{time.perf_counter() - t0:.1f}s wait, {time.perf_counter() - p.started:.1f}s since start, "
+              f"limit {bound:g}s, no .done)", flush=True)
+        return running
 
     # ---------- 끝 ----------
     def finish(self, timeout: float = APPROVAL_WAIT_SECONDS) -> None:
