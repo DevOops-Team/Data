@@ -6,6 +6,7 @@
   python -m collector.injection add --at "2026-11-20 14:03:21+09" --node ip-172-28-74-75.us-east-2.compute.internal \\
       --kind trainer_kill --job eb497561 --note "rank 1 워커 kill -9"
   python -m collector.injection list                 # 최근 20건
+  (--job이 없으면 다음 주입 경계가 같은 노드 기준 — db/025, GPU-406)
   python -m collector.injection delete 3             # 잘못 넣은 기록 지우기
 
 시각에 시간대가 없으면 KST로 본다 (기록표는 KST).
@@ -67,6 +68,9 @@ def main(argv=None) -> int:
     with psycopg.connect() as conn, conn.transaction():
         cur = conn.cursor()
         if args.cmd == "add":
+            if not args.job:   # 다음 주입 경계가 같은 작업이 아니라 같은 노드 기준이 된다 (db/025, GPU-406)
+                print("알림: --job 없음 → 이 주입의 사건은 같은 노드의 다음 주입 전까지만 찾는다. 학습 중이면 --job을 넣을 것",
+                      file=sys.stderr)
             out = {"injection_id": add(cur, at=parse_at(args.at), node=args.node, kind=args.kind,
                                        job_id=args.job, note=args.note)}
         elif args.cmd == "list":

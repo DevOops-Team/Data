@@ -555,3 +555,38 @@ def test_simultaneous_injections_of_other_jobs_do_not_bound_each_other(conn):
     rows = conn.execute(INC).fetchall()
     assert [(r[7], _f(r[2]), _f(r[3]), r[6]) for r in rows] == [
         ("X", 84.0, 180.0, None), ("Y", 84.0, 180.0, None), ("Z", None, None, None)]
+
+
+# ---- 작업 ID 없는 주입은 같은 노드의 다음 주입 전까지 (GPU-406, db/025) ----
+
+def test_injection_without_job_is_bounded_by_next_injection_on_same_node(conn):
+    """학습 없는 노드 종료 시험처럼 --job 없이 같은 노드에 두 번 주입: 앞 주입이 뒤 주입의 감지를 가져가지 않는다."""
+    _inject(conn, "13:50:46", "nq", None)
+    _inject(conn, "14:10:00", "nq", None)
+    event(conn, "fault.detected", D("14:11:00"), node="nq", payload={"ts": D("14:10:30"), "dedup_key": "q2"})
+    rows = conn.execute(INC).fetchall()
+    assert len(rows) == 2 and [r[0] for r in rows] == ["manual", "manual"]
+    first, second = rows
+    assert first[1] is None and first[6] == datetime.fromisoformat(D("14:10:00"))   # 감지 없음, 상한 = 둘째 주입
+    assert _f(second[1]) == 60.0 and second[6] is None                               # 둘째가 감지 14:11을 가져감
+
+
+def test_injection_without_job_ignores_other_nodes(conn):
+    """작업 ID 없는 주입의 상한은 같은 노드만 — 다른 노드 주입은 상한이 아니다."""
+    _inject(conn, "13:50:00", "na", None)
+    _inject(conn, "13:51:00", "nb", None)
+    event(conn, "fault.detected", D("13:52:00"), node="na", payload={"ts": D("13:51:30"), "dedup_key": "a"})
+    first = conn.execute(INC).fetchall()[0]
+    assert _f(first[1]) == 120.0 and first[6] is None
+
+
+def test_injection_cli_warns_without_job(conn, capsys, monkeypatch):
+    from collector import injection
+    import psycopg
+
+    class _Keep:                                   # main()의 with 블록이 fixture 연결을 닫지 않게
+        def __enter__(self): return conn
+        def __exit__(self, *exc): return False
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **k: _Keep())
+    assert injection.main(["add", "--at", "2026-12-03 13:50:46", "--node", "nq", "--kind", "other"]) == 0
+    assert "--job 없음" in capsys.readouterr().err
