@@ -97,6 +97,36 @@ def test_step_seconds_estimated_from_progress_when_not_reported(conn):
     assert r.ettr == pytest.approx((2340 - 240 - 120) / 2340, abs=1e-4)
 
 
+def test_downtime_ends_at_first_progress_after_resume_not_pod_ready(conn):
+    """Pod Ready(10:23) 뒤 승인본 받기 · 불러오기로 첫 step이 10:23:40 → 정지는 10:19 → 10:23:40 = 280초 (GPU-404)."""
+    run_row(conn, "P", 1, T("00:00"), T("01:00"), T("20:00"), "fenced")
+    run_row(conn, "P", 2, T("20:30"), T("23:00"), T("40:00"), "completed")
+    ckpt(conn, "P", 1, 400, T("15:00"))
+    for step, at in ((400, "15:00"), (500, "18:30")):
+        event(conn, "job.progress", T(at), job="P", gen=1, payload={"step": step, "step_seconds": 1.2})
+    event(conn, "fault.injected", T("19:00"), job="P", node="n1")
+    event(conn, "fault.detected", T("19:30"), job="P", node="n1", payload={"ts": T("19:10")})
+    event(conn, "job.resumed", T("23:00"), job="P", gen=2)                                   # Pod 전부 Ready
+    event(conn, "job.progress", T("23:20"), job="P", gen=2, payload={"status": "RUNNING", "step": 400})   # 승인 step 그대로 = 아직
+    event(conn, "job.progress", T("23:40"), job="P", gen=2, payload={"status": "RUNNING", "step": 401})
+    r = measure.compute_job(conn.cursor(), "P")
+    assert r.downtime_s == 280.0
+    assert r.ettr == pytest.approx((2340 - 280 - 120) / 2340, abs=1e-4)
+
+
+def test_downtime_falls_back_to_resumed_then_start(conn):
+    """진행 보고가 없으면 job.resumed, 그것도 없으면 새 세대 시작(지금까지 방식)."""
+    run_row(conn, "B", 1, T("00:00"), T("01:00"), T("20:00"), "fenced")
+    run_row(conn, "B", 2, T("20:30"), T("22:00"), T("40:00"), "completed")
+    ckpt(conn, "B", 1, 400, T("15:00"))
+    event(conn, "job.progress", T("18:30"), job="B", gen=1, payload={"step": 500, "step_seconds": 1.2})
+    event(conn, "fault.injected", T("19:00"), job="B", node="n1")
+    event(conn, "fault.detected", T("19:30"), job="B", node="n1", payload={"ts": T("19:10")})
+    assert measure.compute_job(conn.cursor(), "B").downtime_s == 180.0                     # 시작 10:22까지
+    event(conn, "job.resumed", T("23:00"), job="B", gen=2)
+    assert measure.compute_job(conn.cursor(), "B").downtime_s == 240.0                     # job.resumed 10:23까지
+
+
 def test_reported_step_seconds_wins_over_estimate(scenario):
     assert measure.compute_job(scenario.cursor(), "J").recompute_s == pytest.approx(120.0)   # 보고값 1.2초 그대로
 

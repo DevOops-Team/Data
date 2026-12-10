@@ -127,7 +127,7 @@ python -m collector.measure --exp e2e-1117 --since 2026-11-17T09:00+09:00 --unti
 | `detect_s` · `classify_s` · `recover_s` | 그 작업 장애들의 `v_incidents` 평균. MTTD = detect, MTTR = classify + recover |
 | `lost_steps` | 세대 교체마다 (옛 세대 마지막 `job.progress` step − 재개에 쓴 승인 step) 합 |
 | `wait_s` | 첫 제출 → 첫 학습 시작 |
-| `ettr` | (할당 − 정지 − 재계산) ÷ 할당. 정지 = 장애 시작(주입 시각, 없으면 옛 세대 종료) → 새 세대 시작, 재계산 = 날아간 step × step 시간. step 시간은 trainer가 `job.progress`에 보낸 `step_seconds`, 없으면(저장 간격 고정 잡) 같은 세대의 이어진 진행 보고 (시각 차 ÷ step 차) 중앙값 (GPU-371) |
+| `ettr` | (할당 − 정지 − 재계산) ÷ 할당. 정지 = 장애 시작(주입 시각, 없으면 옛 세대 종료) → 새 세대가 학습을 다시 진행한 첫 시각(승인본 다음 step의 첫 `job.progress` RUNNING, 없으면 `job.resumed`, 그것도 없으면 새 세대 시작 — Pod Ready에서 끊으면 승인본 받기 · 불러오기가 빠져 ETTR이 높게 나옴, GPU-404), 재계산 = 날아간 step × step 시간. step 시간은 trainer가 `job.progress`에 보낸 `step_seconds`, 없으면(저장 간격 고정 잡) 같은 세대의 이어진 진행 보고 (시각 차 ÷ step 차) 중앙값 (GPU-371) |
 
 출력 JSON의 `summary`가 실험 단위 발표 지표 (장애 수로 가중한 MTTD · MTTR, 작업 평균 ETTR, 날아간 step 합).
 
