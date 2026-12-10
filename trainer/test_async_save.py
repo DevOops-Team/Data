@@ -220,6 +220,101 @@ class AsyncSave(unittest.TestCase):
                 s.report(4, 0.5)
         self.assertFalse(os.path.exists(done_path(self.root, 3)))
 
+    # ---- GPU-387: STOP · 예외 때 버리는 저장은 짧게만 기다린다 ----
+    def _stuck_exit(self, exc_type, raise_it, wait_s):
+        """쓰기가 막힌 저장 중에 끝냄 → (걸린 초, .done 있나, hard_exit 호출, future)."""
+        model, opt = fsdp_model()
+        gate = Gate(self.root)
+        hard_exit = mock.Mock()
+        holder = {}
+        try:
+            with mock.patch.dict(os.environ, {ckpt.ABANDON_WAIT_ENV: wait_s}), \
+                    mock.patch.object(dcp, "async_save", gate), \
+                    mock.patch.object(ckpt.Session, "_hard_exit", hard_exit):
+                with self.assertRaises(exc_type), session(self.root) as s:
+                    s.save(model, opt, 3)
+                    holder["future"] = s._pending.future
+                    t0 = time.perf_counter()
+                    raise_it(s)
+            elapsed = time.perf_counter() - t0
+            future = holder["future"]
+            return elapsed, os.path.exists(done_path(self.root, 3)), hard_exit, future, future.done()
+        finally:
+            gate.open()                                                  # 남은 쓰기 스레드를 끝내고 나서 정리
+            if "future" in holder:
+                holder["future"].result(timeout=30)
+
+    def test_stop_during_stuck_save_returns_within_the_limit(self):
+        def stop(s):
+            open(os.path.join(self.root, "STOP"), "w").close()
+            s.report(4, 0.5)
+        elapsed, done, hard_exit, _, was_done = self._stuck_exit(ckpt.Stopped, stop, "0.3")
+        self.assertLess(elapsed, 5)                                      # 600초가 아니라 상한(0.3초)만
+        self.assertGreaterEqual(elapsed, 0.25)
+        self.assertFalse(done)                                           # 버린 저장은 .done 없음
+        self.assertFalse(was_done)
+        hard_exit.assert_called_once_with(1)                             # 쓰기 스레드를 안 기다리고 끝냄
+
+    def test_exception_during_stuck_save_returns_within_the_limit(self):
+        def boom(_s):
+            raise ValueError("boom")
+        elapsed, done, hard_exit, _, _ = self._stuck_exit(ValueError, boom, "0.3")
+        self.assertLess(elapsed, 5)
+        self.assertFalse(done)
+        hard_exit.assert_called_once_with(1)
+
+    def test_zero_limit_does_not_wait(self):
+        def boom(_s):
+            raise ValueError("boom")
+        elapsed, done, hard_exit, _, _ = self._stuck_exit(ValueError, boom, "0")
+        self.assertLess(elapsed, 0.2)
+        self.assertFalse(done)
+        hard_exit.assert_called_once_with(1)
+
+    def test_finished_save_does_not_hard_exit(self):
+        model, opt = fsdp_model()
+        gate = Gate(self.root)
+        hard_exit = mock.Mock()
+        with mock.patch.object(dcp, "async_save", gate), mock.patch.object(ckpt.Session, "_hard_exit", hard_exit):
+            with self.assertRaises(ValueError), session(self.root) as s:
+                s.save(model, opt, 3)
+                gate.open()
+                s._pending.future.result(timeout=30)
+                raise ValueError("boom")
+        hard_exit.assert_not_called()                                    # 이미 끝난 저장 → 평소처럼 예외로 끝남
+
+    def test_finish_still_waits_fully_with_zero_limit(self):
+        model, opt = fsdp_model()
+        gate = Gate(self.root)
+        open(os.path.join(self.root, ckpt.step_name(10) + ".approved"), "w").close()
+        with mock.patch.dict(os.environ, {ckpt.ABANDON_WAIT_ENV: "0"}), \
+                mock.patch.object(dcp, "async_save", gate), session(self.root) as s:
+            s.save(model, opt, 10)
+            gate.open(after=0.3)
+            s.finish(timeout=10)                                         # 정상 종료는 상한과 상관없이 끝까지
+        self.assertTrue(read_done(self.root, 10)["async"])
+
+    def test_abandon_wait_env(self):
+        self.assertEqual(ckpt.abandon_wait_seconds({}), 5.0)
+        self.assertEqual(ckpt.abandon_wait_seconds({ckpt.ABANDON_WAIT_ENV: "0"}), 0.0)
+        self.assertEqual(ckpt.abandon_wait_seconds({ckpt.ABANDON_WAIT_ENV: "2.5"}), 2.5)
+        self.assertEqual(ckpt.abandon_wait_seconds({ckpt.ABANDON_WAIT_ENV: "-3"}), 0.0)
+        self.assertEqual(ckpt.abandon_wait_seconds({ckpt.ABANDON_WAIT_ENV: "x"}), 5.0)
+
+    def test_ddp_save_thread_is_daemon(self):
+        model, opt = ddp_model()
+        gate, real_save, seen = threading.Event(), torch.save, []
+
+        def gated_save(*a, **kw):
+            seen.append(threading.current_thread().daemon)
+            assert gate.wait(30)
+            return real_save(*a, **kw)
+        with mock.patch.object(torch, "save", gated_save), session(self.root, mode="ddp") as s:
+            s.save(model, opt, 2)
+            gate.set()
+        self.assertEqual(seen, [True])                                   # 종료를 붙잡지 않는 스레드
+        self.assertTrue(read_done(self.root, 2)["async"])
+
     def test_failed_background_save_fails_without_done(self):
         model, opt = fsdp_model()
 

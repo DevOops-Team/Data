@@ -78,7 +78,8 @@ gradient accumulation · 옵티마이저 여러 개처럼 `fit()`이 못 하는 
   step N 다음부터 같은 데이터 순서로 이어 간다 (GPU-119). 옵티마이저는 `state`만 저장하고 `param_groups`(lr · betas 등)는 코드 · 스케줄이 정한다
 - 비동기 저장 (GPU-376, **기본 끔**): env `CKPT_ASYNC_SAVE=1`(또는 `Session(async_save=True)`)이면 `dcp.async_save`로 학습은 state_dict · CPU 복사(staging)까지만 멈추고 파일 쓰기는 뒤 스레드가 한다. DDP는 rank 0이 같은 `checkpoint.pt`를 뒤 스레드에서 `torch.save`
   - 순서: `.done`은 저장 future가 **모든 rank에서** 끝난 뒤에만 쓴다 — `report()`의 STOP all_reduce에 "아직 저장 중" 칸을 같이 실어 모든 rank가 끝난 step에서 `.done`. 그 전에는 `.done`이 없어 사이드카가 덜 쓴 조각을 올리지 않는다 (manifest는 사이드카가 `.done` 뒤에 만든다)
-  - 겹침 금지: 다음 `save()` · `finish()` · `with` 정상 종료는 이전 저장이 끝나고 `.done`까지 쓴 뒤 진행. STOP · 예외로 끝나면 저장 스레드를 최대 600초 기다리되 `.done`은 안 쓴다 (다른 rank가 없을 수 있어 통신 없음). 어느 rank든 저장이 실패하면 모든 rank가 `.done` 없이 실패
+  - 겹침 금지: 다음 `save()` · `finish()` · `with` 정상 종료는 이전 저장이 끝나고 `.done`까지 쓴 뒤 진행. 어느 rank든 저장이 실패하면 모든 rank가 `.done` 없이 실패
+  - STOP · 예외로 끝날 때 (GPU-387): 진행 중 저장은 `.done`을 안 쓰니 어차피 버려진다 → 저장 스레드를 **짧게만** 기다린다. 상한은 env `CKPT_ABANDON_WAIT_S`(초, 기본 5, `0`이면 안 기다림, 통신 없음). 로그 `rank N: dropped background save of step-… (finished|still running after …s wait, …s since start, limit …s, no .done)`. 상한까지 안 끝났으면 진행률(`STOPPED` · `FAILED`)을 쓴 뒤 바로 프로세스를 끝낸다(`os._exit`, 종료 코드는 예외 때와 같게 1, `SystemExit(n)`이면 n) — `dcp.async_save` 내부 쓰기 스레드가 인터프리터 종료를 붙잡아 Pod 종료 · 대피가 늦어지지 않게 (스팟 예고 ~2분). DDP의 `torch.save` 스레드는 daemon. 덜 쓴 조각은 로컬 `step-…/`에 남지만 `.done`이 없어 사이드카가 올리지 않고 복구에도 안 쓴다. 정상 종료(`finish()` · 다음 `save()` · `with` 정상 끝)는 지금처럼 끝까지(최대 600초) 기다린다
   - 저장 형식 · 불러오기는 동기와 같다 (같은 FileSystemWriter · `checkpoint.pt`). 끈 채 저장한 것 · 켠 채 저장한 것 서로 재개 가능
   - torch 2.5.1의 `async_save`는 CPU 백엔드 그룹이 필요해서, 기본 그룹이 NCCL만이면 첫 저장 때 모든 rank가 gloo 그룹을 하나 더 만든다 (timeout 600초)
   - 메모리: 저장이 끝날 때까지 이 rank의 모델 · 옵티마이저 조각 사본을 CPU에 하나 더 든다. fp32 + AdamW면 파라미터당 12바이트 → 135M 모델 약 1.6~1.7GB(2장이면 rank당 약 0.8GB). 겹침 금지라 한 번에 한 벌만
