@@ -11,12 +11,12 @@ from collector import measure
 _n = {"off": 0}
 
 
-def event(conn, type_, at, *, job=None, gen=None, node=None, payload=None):
+def event(conn, type_, at, *, job=None, gen=None, node=None, payload=None, eid=None):
     _n["off"] += 1
     conn.execute(
         "INSERT INTO data.events (event_id, schema_version, type, topic, occurred_at, node, job_id, generation, payload, "
         "kafka_partition, kafka_offset) VALUES (%s,1,%s,'t',%s,%s,%s,%s,%s,0,%s)",
-        (f"e{_n['off']}", type_, at, node, job, gen, json.dumps(payload or {}), _n["off"]))
+        (eid or f"e{_n['off']}", type_, at, node, job, gen, json.dumps(payload or {}), _n["off"]))
 
 
 def run_row(conn, job, gen, submitted, started, ended, reason):
@@ -407,6 +407,57 @@ def test_grafana_can_read_phases(pg_dsn, scenario):
     _phase_events(scenario)
     with psycopg.connect(pg_dsn["grafana"]) as g:                             # events 권한 없이 뷰만 읽는 계정
         assert float(g.execute("SELECT mttr_s FROM data.v_incident_phases").fetchone()[0]) == 240.0
+
+
+# ---- 대피 판단: job.fenced 또는 다음 제출 recovery_id → spot · node 장애 (GPU-386, db/024) ----
+
+S = "2026-12-08T10:{}+09:00".format
+EVAC = "SELECT evacuated, evac_end_at, evac_end_source, fenced_at FROM data.v_incident_phases ORDER BY injected_at"
+
+
+def _spot_evacuation(conn, job, gen, *, notice, detected, end_type, end_at, submitted, eid, rid=None):
+    """7866b5bd처럼: 스팟 예고 → 분류(evacuate_preemptive) → 옛 세대 끝(fenced 또는 failed) → 다음 세대가 recovery_id로 제출."""
+    event(conn, "job.progress", S(notice), job=job, gen=gen, payload={"status": "RUNNING", "step": 120 * gen})
+    event(conn, "fault.detected", S(detected), job=job, gen=gen, node=f"n{gen}", eid=eid,
+          payload={"ts": S(notice), "source": "spot", "suggested_action": "evacuate_preemptive", "dedup_key": eid})
+    event(conn, end_type, S(end_at), job=job, gen=gen)
+    event(conn, "job.submitted", S(submitted), job=job, gen=gen + 1, payload={"recovery_id": rid or eid})
+
+
+def test_spot_evacuation_counts_with_fenced_or_failed_end(conn):
+    """세대 1은 컨트롤러 삭제가 먼저(job.fenced), 세대 2는 노드그룹 비우기가 먼저(job.failed). 둘 다 대피, 장애는 1건씩."""
+    ckpt(conn, "SP", 1, 100, S("05:00"))
+    _spot_evacuation(conn, "SP", 1, notice="11:50", detected="12:19", end_type="job.fenced", end_at="12:45",
+                     submitted="13:18", eid="spot-g1")
+    _spot_evacuation(conn, "SP", 2, notice="19:59", detected="20:34", end_type="job.failed", end_at="21:02",
+                     submitted="22:15", eid="spot-g2")
+    assert conn.execute("SELECT count(*) FROM data.v_incidents").fetchone()[0] == 2       # job.failed로 장애가 더 생기지 않음
+    rows = conn.execute(EVAC).fetchall()
+    assert rows[0] == (True, datetime.fromisoformat(S("12:45")), "job.fenced", datetime.fromisoformat(S("12:45")))
+    assert rows[1] == (True, datetime.fromisoformat(S("21:02")), "job.failed", None)    # fenced_at은 비고 대피 끝은 실패 시각
+
+
+def test_failed_end_without_spot_recovery_id_is_not_evacuation(conn):
+    """다음 제출의 recovery_id가 이 장애가 아니면(예: 앱 오류 제자리 재시작) 대피로 보지 않는다."""
+    _spot_evacuation(conn, "AP", 1, notice="19:59", detected="20:34", end_type="job.failed", end_at="21:02",
+                     submitted="22:15", eid="spot-x", rid="other-fault")
+    assert conn.execute(EVAC).fetchall() == [(False, None, None, None)]
+
+
+def test_recovery_id_of_pod_fault_is_not_evacuation(conn):
+    """recovery_id가 pod 장애(restart_in_place)를 가리키면 대피가 아니다 — spot · node만."""
+    event(conn, "job.progress", S("19:00"), job="PD", gen=1, payload={"status": "RUNNING", "step": 10})
+    event(conn, "fault.detected", S("20:00"), job="PD", gen=1, node="n1", eid="pod-1",
+          payload={"ts": S("19:50"), "source": "pod", "suggested_action": "restart_in_place", "dedup_key": "pod-1"})
+    event(conn, "job.failed", S("20:10"), job="PD", gen=1)
+    event(conn, "job.submitted", S("21:00"), job="PD", gen=2, payload={"recovery_id": "pod-1"})
+    assert conn.execute(EVAC).fetchall() == [(False, None, None, None)]
+
+
+def test_evacuation_columns_keep_existing_phases(scenario):
+    _phase_events(scenario)
+    assert _phases(scenario) == [20.0, 10.0, 20.0, 5.0, 155.0, 0.0, 30.0, 240.0]          # 015 구간 값 그대로
+    assert scenario.execute(EVAC).fetchone()[:3] == (True, datetime.fromisoformat(T("19:50")), "job.fenced")
 
 
 # ---- 주입 장애의 사건은 같은 작업의 다음 주입 전까지 (GPU-375, db/019) ----
