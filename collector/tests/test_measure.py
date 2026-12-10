@@ -590,3 +590,76 @@ def test_injection_cli_warns_without_job(conn, capsys, monkeypatch):
     monkeypatch.setattr(psycopg, "connect", lambda *a, **k: _Keep())
     assert injection.main(["add", "--at", "2026-12-03 13:50:46", "--node", "nq", "--kind", "other"]) == 0
     assert "--job 없음" in capsys.readouterr().err
+
+
+# ---- 주입 장애의 범위는 복구 완료(재개)에서 끝 (GPU-413, db/026) ----
+
+K = "2026-12-10T{}+09:00".format
+
+
+def _inject_k(conn, at, node, job):
+    from collector import injection
+    injection.add(conn.cursor(), at=injection.parse_at(f"2026-12-10 {at}"), node=node, kind="trainer_kill", job_id=job)
+
+
+def _kafka002(conn, *, resume=True):
+    """12/10 KAFKA-002 (e7634583): 세대 1 step 130에서 주입 → 세대 2가 100부터 재개 → 같은 노드에 실제 스팟 예고."""
+    ckpt(conn, "E", 1, 100, K("16:06:46"))
+    event(conn, "job.progress", K("16:07:00"), job="E", gen=1, payload={"status": "RUNNING", "step": 130})
+    _inject_k(conn, "16:07:17", "nk", "E")
+    event(conn, "fault.detected", K("16:08:05"), job="E", gen=1, node="nk", eid="pod-e",
+          payload={"ts": K("16:07:22"), "source": "pod", "suggested_action": "restart_in_place", "dedup_key": "pod-e"})
+    if resume:
+        event(conn, "job.resumed", K("16:09:50"), job="E", gen=2)
+        event(conn, "job.progress", K("16:10:19"), job="E", gen=2, payload={"status": "RUNNING", "step": 105})
+        ckpt(conn, "E", 2, 200, K("16:12:48"))
+        event(conn, "job.progress", K("16:12:50"), job="E", gen=2, payload={"status": "RUNNING", "step": 201})
+    event(conn, "fault.detected", K("16:13:34"), job="E", gen=2, node="nk", eid="spot-e",
+          payload={"ts": K("16:13:34"), "source": "spot", "suggested_action": "evacuate_preemptive",
+                   "dedup_key": "spot-e"})
+    if resume:
+        event(conn, "job.resumed", K("16:16:50"), job="E", gen=3)
+        event(conn, "job.progress", K("16:17:02"), job="E", gen=3, payload={"status": "RUNNING", "step": 205})
+
+
+def test_real_fault_after_injection_recovered_is_its_own_incident(conn):
+    """재개(16:10:19) 뒤 새 세대에 온 실제 스팟 예고는 주입에 묶이지 않고 따로 센다. 주입 장애 지표는 그대로."""
+    _kafka002(conn)
+    rows = conn.execute(INC).fetchall()
+    assert len(rows) == 2 and rows[0][0] == "manual" and rows[1][0] in ("signal", "evidence")
+    inj, spot = rows
+    assert (_f(inj[1]), _f(inj[3]), inj[4]) == (48.0, 134.0, datetime.fromisoformat(K("16:10:19")))
+    assert spot[4] == datetime.fromisoformat(K("16:17:02"))                 # 세대 3 재개 (승인 200 다음 step)
+    assert spot[7] == "E" and _f(spot[3]) == 208.0                          # 분류(예고) → 재개 3분 28초
+
+
+def test_signals_before_resume_still_belong_to_injection(conn):
+    """재개 전 신호(120초 묶음 밖, 같은 세대)는 지금처럼 주입 장애에 묶인다."""
+    _kafka002(conn)
+    event(conn, "fault.detected", K("16:10:10"), job="E", gen=1, node="nk", eid="jf-e",
+          payload={"ts": K("16:10:00"), "source": "job_failed", "suggested_action": "restart_in_place", "dedup_key": "jf-e"})
+    assert [r[0] for r in conn.execute(INC).fetchall()][0] == "manual"
+    assert len(conn.execute(INC).fetchall()) == 2                           # 늘지 않음 (스팟만 따로)
+
+
+def test_old_generation_signal_after_resume_stays_with_injection(conn):
+    """재개 뒤라도 주입 장애 세대(1)에 대한 늦은 신호는 같은 장애."""
+    _kafka002(conn)
+    event(conn, "fault.detected", K("16:11:00"), job="E", gen=1, node="nk", eid="late-e",
+          payload={"ts": K("16:07:30"), "source": "job_failed", "suggested_action": "restart_in_place", "dedup_key": "late-e"})
+    assert len(conn.execute(INC).fetchall()) == 2
+
+
+def test_without_resume_window_keeps_old_bounds(conn):
+    """주입 장애가 재개되지 않으면(HOLD · 거절) 15분 안 같은 노드 신호는 지금처럼 주입에 묶인다."""
+    _kafka002(conn, resume=False)
+    rows = conn.execute(INC).fetchall()
+    assert [r[0] for r in rows] == ["manual"] and rows[0][4] is None
+
+
+def test_grafana_can_read_incidents_through_function(pg_dsn, conn):
+    """뷰가 SECURITY DEFINER 함수로 events를 읽으므로 뷰 권한만 있는 계정도 조회된다."""
+    import psycopg
+    _kafka002(conn)
+    with psycopg.connect(pg_dsn["grafana"]) as g:
+        assert g.execute("SELECT count(*) FROM data.v_incidents").fetchone()[0] >= 0
