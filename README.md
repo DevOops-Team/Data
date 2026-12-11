@@ -211,3 +211,6 @@ Data/
 operator가 인증된 관리자 API에서만 반환한다. 일반 사용자 사건 응답에는 포함하지 않는다.
 조회 뷰 적용 전 Backend는 목록을 유지하고 원본 조회 상태를 unavailable로 전달한다.
 이 뷰는 새로운 원본 오류를 생성하지 않으며, events에 저장되지 않은 내용은 복원하지 않는다.
+
+
+`db/028_ui_job_placements.sql`은 job-watcher의 job.placement 관측에서 노드 목록·클러스터·세대·JobSet UID·복구 ID만 제공하는 backend_ro SELECT 뷰다. 027 다음 data_app으로 적용한다. Backend는 페이지에 연결된 명시적 복구 ID로 이후 배치를 찾고 직전 세대 관측과 비교한다. Node/Pod UID를 기록하지 않은 사건은 같은 물리 노드 또는 Pod 교체를 확정하지 않는다. 뷰 적용 전에는 API의 placement가 생략되며 사건 원래 노드만 표시한다.
