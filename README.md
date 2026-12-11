@@ -202,3 +202,12 @@ Data/
 
 - `develop`: 작업 브랜치. 여기로 push
 - `main`: `develop` → `main` PR로만 반영
+
+### 관리자 사건 원본 오류 조회 (GPU-349)
+
+`db/027_ui_incident_raw.sql`은 기존 사건을 수정하지 않고 읽기 전용
+`data.v_ui_incident_raw(event_id, job_id, cluster, raw, init_detail, init_reason)`를 추가한다.
+026 이후 data_app으로 적용한다. Backend는 기본 사건 목록 조회와 별도로 원본을 읽고,
+operator가 인증된 관리자 API에서만 반환한다. 일반 사용자 사건 응답에는 포함하지 않는다.
+조회 뷰 적용 전 Backend는 목록을 유지하고 원본 조회 상태를 unavailable로 전달한다.
+이 뷰는 새로운 원본 오류를 생성하지 않으며, events에 저장되지 않은 내용은 복원하지 않는다.
