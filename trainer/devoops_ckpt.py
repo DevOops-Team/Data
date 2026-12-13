@@ -34,6 +34,9 @@ trainer 이미지에 들어 있다 (/opt/train, PYTHONPATH). 안 써도 되지�
                 s.report(step, loss)                        # 진행률 · 지표 · 저장 간격 측정 · 펜싱 STOP 확인
                 if s.should_save(step):
                     s.save(model, optimizer, step)          # CKPT_DIR/step-N/ (DCP) + .done → 사이드카가 업로드 · 승인
+                if step % 500 == 0:
+                    with s.busy("eval"):                    # step이 안 오르는 일은 감싼다 → 학습 멈춤 알림이 안 뜸 (GPU-418)
+                        evaluate(model)                     # fit() 안(loss_fn 등)에서는 ckpt.busy("eval")
                 if step >= total: break
             epoch += 1
         s.finish()                                          # 마지막 저장이 승인될 때까지 대기
@@ -57,6 +60,7 @@ trainer 이미지에 들어 있다 (/opt/train, PYTHONPATH). 안 써도 되지�
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import json
@@ -233,7 +237,16 @@ class ProgressFile:
         os.replace(tmp, self.path)
 
 
-STAGES = ("init", "train", "checkpoint", "finalize")
+STAGES = ("init", "train", "checkpoint", "finalize", "eval", "export", "busy")
+# 사용자 코드가 busy()로 표시하는 바쁨 단계 (GPU-418). 이 단계에선 step이 안 올라도 학습 멈춤으로 보지 않는다
+# (Monitoring 규칙은 90초 내내 stage="train"일 때만 정체를 본다. 바쁨이 30분 넘으면 경고만). 모르는 이름은 "busy"
+BUSY_STAGES = ("eval", "export", "busy")
+
+
+def busy_stage(reason: str) -> str:
+    """busy(reason)의 reason → train_stage 라벨. 라벨 값이 늘지 않게 정해진 것만 쓰고 나머지는 "busy"."""
+    r = str(reason or "").strip().lower()
+    return r if r in BUSY_STAGES else "busy"
 
 
 # 초. Monitoring docs/training-metrics.md 3절. SmolLM2(step 약 1.3초) · Qwen 큰 모델(7~23초 추정) 근처에 칸이 2~3개씩
@@ -281,6 +294,9 @@ class Metrics:
     def __init__(self, labels: dict, port: int):
         self.on = False
         self.labels = labels
+        self.current: str | None = None                       # 지금 단계 (지표가 꺼져 있어도 기록)
+        self.since: float | None = None                       # 그 단계가 시작된 unix 시각
+        self._lock = threading.Lock()
         try:
             from prometheus_client import CollectorRegistry, Gauge, Histogram, start_http_server
         except ImportError:
@@ -298,14 +314,25 @@ class Metrics:
         self.loss = Gauge("train_loss", "마지막 step loss (전체 rank 평균)", base, registry=r)
         self.loss_avg = Gauge("train_loss_avg", f"최근 {LOSS_AVG_STEPS} step loss 이동평균 (GPU-367)", base, registry=r)
         self.stage_g = Gauge("train_stage", "현재 단계 (해당 단계만 1)", base + ["stage"], registry=r)
+        self.stage_since = Gauge("train_stage_since_seconds", "현재 단계가 시작된 unix 시각 (단계가 바뀔 때만, GPU-418)",
+                                 base, registry=r)
         self.last_ckpt = Gauge("train_last_checkpoint_step", "마지막으로 .done을 만든 step", base, registry=r)
         start_http_server(port, registry=r)
         self.on = True
 
     def stage(self, name: str) -> None:
-        if self.on:
-            for s in STAGES:
-                self.stage_g.labels(**self.labels, stage=s).set(1 if s == name else 0)
+        """train_stage를 name만 1로. 같은 단계를 다시 부르면 since는 그대로 (실제로 바뀔 때만 새 시각)."""
+        if name not in STAGES:
+            raise ValueError(f"unknown stage {name!r}")
+        with self._lock:
+            changed = name != self.current
+            if changed:
+                self.current, self.since = name, time.time()
+            if self.on:
+                for s in STAGES:
+                    self.stage_g.labels(**self.labels, stage=s).set(1 if s == name else 0)
+                if changed:
+                    self.stage_since.labels(**self.labels).set(self.since)
 
     def step(self, step: int, loss: float, step_seconds: float, data_wait: float, phase: str,
              loss_avg: float | None = None) -> None:
@@ -828,6 +855,8 @@ class Session:
         self._prof = None
         self._loss_avg = LossAverage()
         self.metrics.stage("init")
+        global _ACTIVE
+        _ACTIVE = self                                          # 모듈 busy()가 찾는 지금 세션 (GPU-418)
         self.progress.write(status="RUNNING", step=0, total_steps=total_steps, last_checkpoint_step=0)
         if self.every is not None:
             self.progress.write(checkpoint_every_steps=self.every)
@@ -839,6 +868,9 @@ class Session:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> bool:
+        global _ACTIVE
+        if _ACTIVE is self:
+            _ACTIVE = None
         self._stop_profiler()
         if exc is None and self._pending is not None:          # finish()를 안 부르고 끝남: 저장을 끝까지 마무리
             try:
@@ -945,6 +977,30 @@ class Session:
             self._complete_pending()
         self._mark = time.perf_counter()
 
+    @contextlib.contextmanager
+    def busy(self, reason: str = "busy"):
+        """step이 안 오르는 일(평가 · 내보내기 등)을 감싼다: 블록 동안 train_stage가 바쁨 단계라 학습 멈춤으로 안 본다 (GPU-418).
+
+            with s.busy("eval"):
+                evaluate(model)
+
+        reason은 "eval" · "export"이면 그대로, 나머지는 "busy". 끝나면(예외여도) 들어가기 전 단계로 돌아간다 (겹쳐 써도 됨).
+        블록에 걸린 시간은 다음 step 시간 · 저장 간격 측정에 섞이지 않는다. 학습 스레드에서만 부른다.
+        데이터 읽기가 느린 건 바쁨이 아니다 (진짜 멈춤일 수 있어 감싸지 않는다). 30분 넘으면 Monitoring이 경고한다.
+        """
+        prev = self.metrics.current or "train"
+        t0 = time.perf_counter()
+        self.metrics.stage(busy_stage(reason))
+        try:
+            yield self
+        finally:
+            self.metrics.stage(prev)
+            took = time.perf_counter() - t0
+            if self._mark is not None:
+                self._mark += took                              # 바쁜 시간은 step 시간이 아님
+            if self._measure_start is not None and self.every is None:
+                self._measure_start += took                     # 저장 간격 측정에서도 뺀다
+
     def should_save(self, step: int) -> bool:
         """이번 step에 저장할지. 마지막 step은 항상, 그 밖에는 고정 간격 또는 측정한 간격마다 (측정 전에는 안 함)."""
         return step == self.total or (self.every is not None and step % self.every == 0)
@@ -959,6 +1015,7 @@ class Session:
         import torch.distributed as dist
 
         start = time.perf_counter()
+        back = self.metrics.current if self.metrics.current in BUSY_STAGES else "train"   # busy() 안에서 저장해도 그대로 돌아감
         self.metrics.stage("checkpoint")                        # 저장 중 step이 안 오르는 걸 정체로 보지 않게
         self._complete_pending()                                # 겹침 금지
         if not self.async_save:
@@ -990,7 +1047,7 @@ class Session:
                 if self.rank == 0:
                     print(f"step {step}: saving {step_name(step)} in background (training paused {took:.1f}s)",
                           flush=True)
-        self.metrics.stage("train")
+        self.metrics.stage(back)
         self._mark = time.perf_counter()                        # 저장 시간이 다음 step 시간에 섞이지 않게
         return took
 
@@ -1088,6 +1145,25 @@ class Session:
         if self._prof is not None:
             self._prof.stop()
             self._prof = None
+
+
+_ACTIVE: "Session | None" = None
+
+
+@contextlib.contextmanager
+def busy(reason: str = "busy"):
+    """지금 세션의 Session.busy(reason). fit()처럼 세션을 직접 안 쥔 코드(loss_fn · 콜백)용. 세션이 없으면 아무것도 안 함.
+
+        import devoops_ckpt as ckpt
+        with ckpt.busy("eval"):
+            evaluate(model)
+    """
+    s = _ACTIVE
+    if s is None:
+        yield None
+        return
+    with s.busy(reason):
+        yield s
 
 
 def _sync() -> None:
