@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -262,6 +263,83 @@ class MetricsHelpers(unittest.TestCase):
         m.stage("train"); m.step(1, 2.0, 0.5, 0.01, "warmup", loss_avg=2.0); m.checkpoint(1); m.kernels([])  # noqa: E702
 
 
+class BusyStage(unittest.TestCase):
+    """GPU-418: busy()로 감싼 동안 train_stage가 바쁨 단계 → 학습 멈춤 알림이 안 뜸. 끝나면 이전 단계로."""
+
+    def session(self, stage="train"):
+        s = ckpt.Session.__new__(ckpt.Session)              # torch 없이 busy()에 필요한 것만
+        s.metrics = ckpt.Metrics({"job_id": "j", "generation": "1", "rank": "0"}, port=0)
+        s.metrics.stage(stage)
+        s._mark, s._measure_start, s.every = None, None, 10
+        return s
+
+    def test_known_reasons_keep_their_name_and_others_are_busy(self):
+        self.assertEqual(ckpt.busy_stage("eval"), "eval")
+        self.assertEqual(ckpt.busy_stage(" Export "), "export")
+        for r in ("validate", "", None, "train", "checkpoint"):
+            self.assertEqual(ckpt.busy_stage(r), "busy")
+
+    def test_block_sets_busy_stage_and_restores(self):
+        s = self.session()
+        with s.busy("eval"):
+            self.assertEqual(s.metrics.current, "eval")
+        self.assertEqual(s.metrics.current, "train")
+
+    def test_nested_blocks_restore_each_previous_stage(self):
+        s = self.session()
+        with s.busy("eval"):
+            with s.busy("export"):
+                self.assertEqual(s.metrics.current, "export")
+            self.assertEqual(s.metrics.current, "eval")
+        self.assertEqual(s.metrics.current, "train")
+
+    def test_exception_still_restores(self):
+        s = self.session("init")
+        with self.assertRaises(RuntimeError):
+            with s.busy("eval"):
+                raise RuntimeError("boom")
+        self.assertEqual(s.metrics.current, "init")
+
+    def test_busy_time_is_not_step_time(self):
+        s = self.session()
+        s._mark = 100.0
+        s._measure_start, s.every = 50.0, None              # 저장 간격 측정 중
+        with s.busy("eval"):
+            time.sleep(0.05)
+        self.assertGreaterEqual(s._mark, 100.05)
+        self.assertGreaterEqual(s._measure_start, 50.05)
+
+    def test_since_changes_only_when_stage_changes(self):
+        m = ckpt.Metrics({"job_id": "j", "generation": "1", "rank": "0"}, port=0)
+        m.stage("train")
+        first = m.since
+        time.sleep(0.01)
+        m.stage("train")
+        self.assertEqual(m.since, first)
+        m.stage("eval")
+        self.assertGreater(m.since, first)
+
+    def test_unknown_stage_name_is_rejected(self):
+        m = ckpt.Metrics({"job_id": "j", "generation": "1", "rank": "0"}, port=0)
+        with self.assertRaises(ValueError):
+            m.stage("validate")
+
+    def test_module_busy_without_session_does_nothing(self):
+        self.assertIsNone(ckpt._ACTIVE)
+        with ckpt.busy("eval") as s:
+            self.assertIsNone(s)
+
+    def test_module_busy_uses_active_session(self):
+        s = self.session()
+        ckpt._ACTIVE = s
+        try:
+            with ckpt.busy("eval"):
+                self.assertEqual(s.metrics.current, "eval")
+            self.assertEqual(s.metrics.current, "train")
+        finally:
+            ckpt._ACTIVE = None
+
+
 class LossAverageTest(unittest.TestCase):
     """GPU-367: 화면 그래프용 최근 N step loss 이동평균 (단일 step loss는 배치마다 크게 튄다)."""
 
@@ -326,6 +404,24 @@ class MetricsExport(unittest.TestCase):
         # 데이터 대기는 ms 단위 칸 (WAIT_BUCKETS): 0.02초 → 0.01 칸엔 없고 0.025 칸부터 들어감
         self.assertIn('train_data_wait_seconds_bucket{generation="1",job_id="3f9a1c2e",le="0.01",phase="steady",rank="0"} 0.0', body)
         self.assertIn('train_data_wait_seconds_bucket{generation="1",job_id="3f9a1c2e",le="0.025",phase="steady",rank="0"} 1.0', body)
+        self.assertIn("train_stage_since_seconds", body)
+
+    def test_busy_stage_is_one_hot_and_since_is_set_on_change(self):
+        import socket
+        import urllib.request
+
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        m = ckpt.Metrics({"job_id": "j", "generation": "1", "rank": "0"}, port=port)
+        before = time.time()
+        m.stage("train")
+        m.stage("eval")
+        body = urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5).read().decode()
+        ones = [ln for ln in body.splitlines() if ln.startswith("train_stage{") and ln.endswith(" 1.0")]
+        self.assertEqual(ones, ['train_stage{generation="1",job_id="j",rank="0",stage="eval"} 1.0'])
+        since = next(ln for ln in body.splitlines() if ln.startswith("train_stage_since_seconds{"))
+        self.assertGreaterEqual(float(since.split()[-1]), before)
 
 class CheckpointArtifacts(unittest.TestCase):
     def test_artifacts_exist_before_done_and_only_rank_zero_writes(self):

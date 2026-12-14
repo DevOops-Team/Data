@@ -56,6 +56,7 @@ gradient accumulation · 옵티마이저 여러 개처럼 `fit()`이 못 하는 
 | `s.data_position(start, steps_per_epoch)` | 재개하려면 | 데이터 위치 `(epoch, 건너뛸 배치 수)` |
 | `s.report(step, loss, data_wait)` | 선택 | 진행률(화면) · 지표(:8000) · 저장 간격 측정 · 펜싱 STOP 확인. **안 부르면 측정 전이라 마지막 step에만 저장** |
 | `s.should_save(step)` · `s.save(model, optimizer, step)` | 저장하려면 | 간격마다 `/ckpt/step-N/` + `.done` → 사이드카가 업로드 · 승인 |
+| `s.busy("eval")` · `ckpt.busy("eval")` | step이 안 오르는 일을 할 때 | `with` 블록 동안 `train_stage`가 바쁨 단계(`eval` · `export` · 그 밖은 `busy`) → 학습 멈춤 알림이 안 뜸. 끝나면(예외여도) 이전 단계로. 블록 시간은 step 시간 · 저장 간격 측정에서 빠짐. `ckpt.busy`는 `fit()`의 `loss_fn` 등 세션을 안 쥔 코드용, 세션 없으면 아무것도 안 함 (GPU-418) |
 | `s.finish()` | 권장 | 마지막 저장 `.approved`를 최대 120초 대기 → COMPLETED |
 | `Session(model_keys=...)` · `s.model_keys` | QLoRA | 저장 · 재개할 모델 state_dict 키 (기본 None = 전부). 어댑터 이름만 주면 체크포인트에 4bit 기본 가중치가 안 들어간다. 재개 때 그 키만 읽고, 없는 키가 있으면 실패 |
 
@@ -89,9 +90,10 @@ gradient accumulation · 옵티마이저 여러 개처럼 `fit()`이 못 하는 
   - 메모리 가드 (GPU-382): 비동기 저장 직전에 이번 사본 크기(이 rank state_dict 텐서 바이트 합, DDP는 rank 0만)와 cgroup 여유(`memory.max` − (`memory.current` − `inactive_file`), v1은 `memory.limit_in_bytes` · `usage_in_bytes`)를 비교해, 사본 + 마진이 여유보다 크면 **그 회차만 동기 저장**. 한 rank라도 모자라면 all_reduce로 모든 rank가 같이 동기 (DCP 집단 통신 어긋남 방지). 모자란 rank는 `rank N: step S: async checkpoint needs …MiB + margin …MiB but only …MiB free (limit …MiB) -> sync save` 로그, `.done`에는 `"async": false, "async_fallback": "memory"`. 마진은 env `CKPT_ASYNC_MEM_MARGIN_MB`(MiB), 없으면 max(1GiB, 한도의 10%) — 14Gi Pod면 1.4GiB. 한도가 없거나("max") 못 읽으면 가드 없이 비동기
 - 저장 시간 기록 (GPU-376): `.done`에 `{"save_ms", "save_blocking_ms", "async"}` JSON. `save_ms` = 저장 시작 → 모든 조각을 다 씀, `save_blocking_ms` = 그중 학습이 멈춘 시간(이전 저장 대기 포함). 동기면 둘이 같다.
   사이드카 rank 0이 `checkpoint.approved` payload에 실어 수집기가 `data.checkpoints.save_ms`에 넣는다 (`save_blocking_ms`는 `data.events.payload`에만)
-- 학습 지표 (GPU-96): 모든 rank가 `:8000/metrics`(env `METRICS_PORT`, 0이면 끔)로 8개를 연다 — 이름 · 라벨 · 버킷은 Monitoring 레포 `docs/training-metrics.md`.
-  `train_step_seconds`(저장 전까지) · `train_data_wait_seconds` · `train_current_step` · `train_loss`(전체 rank 평균) · `train_loss_avg`(최근 100 step 이동평균, 학습 화면 그래프) · `train_stage` · `train_last_checkpoint_step`,
-  `train_rank_compute_seconds` · `train_rank_comm_seconds`는 `PROFILE_EVERY`(기본 25) step마다 1 step만 torch.profiler로 (GPU에서만). JobSet: trainer `containerPort: 8000` + Pod `prometheus.io/*` 어노테이션
+- 학습 지표 (GPU-96): 모든 rank가 `:8000/metrics`(env `METRICS_PORT`, 0이면 끔)로 연다 — 이름 · 라벨 · 버킷은 Monitoring 레포 `docs/training-metrics.md`.
+  `train_step_seconds`(저장 전까지) · `train_data_wait_seconds` · `train_current_step` · `train_loss`(전체 rank 평균) · `train_loss_avg`(최근 100 step 이동평균, 학습 화면 그래프) · `train_stage`(init · train · checkpoint · finalize · 바쁨 eval · export · busy 중 하나만 1) · `train_stage_since_seconds`(지금 단계가 시작된 unix 시각, 단계가 바뀔 때만 갱신 — GPU-418) · `train_last_checkpoint_step`,
+  `train_rank_compute_seconds` · `train_rank_comm_seconds`는 `PROFILE_EVERY`(기본 25) step마다 1 step만 torch.profiler로 (GPU에서만). JobSet: trainer `containerPort: 8000` + Pod `prometheus.io/*` 어노테이션.
+  학습 멈춤 알림(Monitoring `FailoverTrainingStalled`)은 90초 내내 모든 rank가 `stage="train"`일 때만 step 정체를 본다 → 저장 · 바쁨 단계는 멈춤이 아니다. 바쁨이 30분 넘으면 Slack 경고만 (재시작 없음). 데이터 읽기는 바쁨으로 표시하지 않는다 (진짜 멈춤일 수 있음)
 - 실패 기록 (GPU-188): `with Session` 안에서 예외로 끝나면 진행률에 `FAILED` + 이유 한 줄 → `v_job_status.progress_error`. 펜싱 STOP은 실패로 안 남김 — 어느 rank든 STOP을 받으면 모든 rank가 같은 step에서 멈추고 진행률 `STOPPED` (GPU-244). 종료 코드 75는 없앰 (ADR-43, 종료 코드 1은 뜻 없음)
 
 ## 확인
