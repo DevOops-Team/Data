@@ -20,6 +20,9 @@
 재시도: 일시 오류는 3회(5 → 10 → 20초), 다운로드 전체 제한 DOWNLOAD_DEADLINE_S(기본 600초).
 복구 컨트롤러의 '복원 · 학습 진행 확인 30분' 안에 끝나도록 한다.
 
+시작 진단 (GPU-433, ckpt/init_diag.py): init.started → init.dns · DynamoDB 요청마다 init.ddb_call · 재시도 init.ddb_retry.
+DynamoDB 클라이언트는 연결 5초 · 응답 10초 · boto 재시도 standard 3회 (기본 60초 대신).
+
 다운로드 감시 (GPU-263, ckpt/download_watch.py): Kueue 대기(20분) 안에 못 끝날 다운로드를 1분 안에 알아챈다.
   예상 시간이 여유 뺀 예산을 넘으면 job.init_slow 경고(계속 받음), Kueue 한계를 넘으면 실패 download_too_slow,
   60초 동안 0바이트면 실패 download_stalled. 실패는 바로 보고하고 프로세스를 끝낸다(종료 코드 4).
@@ -33,8 +36,11 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
+import boto3
+
 from . import layout
 from . import events
+from . import init_diag
 from .config import Config
 from .download_watch import DownloadWatch, Watchdog
 from .evidence import jobset_name
@@ -128,6 +134,7 @@ def run(cfg: Config, fencing: FencingTable, store: Store, policy: RetryPolicy | 
     policy = policy or RetryPolicy(deadline_s=float(os.environ.get("DOWNLOAD_DEADLINE_S", "600")))
     policy.started()
     FAILURE.clear()
+    init_diag.log_started(cfg)
     watch = watch or DownloadWatch(init_started=policy._t0)
     store.progress, store.watch = watch.add, watch
     dog = Watchdog(watch, on_watch_fail or (lambda r, d: _abort_download(cfg, fencing, r, d)),
@@ -164,7 +171,7 @@ def _publish_slow(cfg: Config, detail: dict) -> None:
 
 def _run(cfg: Config, fencing: FencingTable, store: Store, policy: RetryPolicy, watch: DownloadWatch) -> int:
     try:
-        item = policy.call(lambda: fencing.get(cfg.job_id))
+        item = init_diag.ddb_call("get_item", lambda: fencing.get(cfg.job_id), policy, policy._t0)
     except Exception as e:  # noqa: BLE001
         return _fail(EXIT_DOWNLOAD, "init.ddb_unreachable", error=repr(e))
     if item is None:
@@ -180,7 +187,8 @@ def _run(cfg: Config, fencing: FencingTable, store: Store, policy: RetryPolicy, 
 
     # 2. owner 선점 (조건 실패는 재시도하지 않음, 연결 오류만 재시도)
     try:
-        claimed = policy.call(lambda: fencing.claim_owner(cfg.job_id, cfg.generation, cfg.cluster))
+        claimed = init_diag.ddb_call("claim_owner", lambda: fencing.claim_owner(cfg.job_id, cfg.generation, cfg.cluster),
+                                     policy, policy._t0)
     except Exception as e:  # noqa: BLE001
         return _fail(EXIT_DOWNLOAD, "init.ddb_unreachable", error=repr(e))
     if not claimed:
@@ -283,7 +291,11 @@ def report_failure(cfg: Config, code: int) -> None:
 
 def main() -> None:
     cfg = Config.from_env()
-    fencing = FencingTable(cfg.table, region=cfg.region)
+    init_diag.enable_boto_retry_log()
+    ddb = boto3.client(  # 짧은 제한 · 진단 로그용 DynamoDB 클라이언트 (GPU-433)
+        "dynamodb", region_name=cfg.region, config=init_diag.ddb_client_config())
+    init_diag.start_dns_probe(ddb)
+    fencing = FencingTable(cfg.table, client=ddb, region=cfg.region)
     code = run(cfg, fencing, Store(cfg.bucket, region=cfg.region))
     if code != EXIT_OK:
         await_jobset_uid(cfg, fencing)
