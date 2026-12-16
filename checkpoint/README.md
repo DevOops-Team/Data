@@ -56,6 +56,8 @@ S3 · DynamoDB 주소는 boto3 표준 `AWS_ENDPOINT_URL`로 바꾼다(로컬만)
 
 재시도 (규약 10절 · 한송이 「장애 복구 규약」 4절과 맞춤): `RETRY_ATTEMPTS`(3) · `RETRY_BACKOFF`(5,10,20초) · `DOWNLOAD_DEADLINE_S`(600, ckpt-init 전체). 연결 오류만 재시도, 손상 · 조건 거부는 재시도 안 함. 사이드카는 연결 오류로 STOP하거나 죽지 않고 다음 사이클에 다시 함. 업로드가 재시도까지 실패하면 그 step만 미승인.
 
+ckpt-init 시작 진단 (GPU-433, `ckpt/init_diag.py`): 12/15 시험에서 첫 로그 전 52~60초 공백이 있었는데 그 사이 DynamoDB 요청 2번(`get_item` · `claim_owner`)이 로그를 안 남겨 원인을 못 갈랐다. 이제 `init.started`(job · 세대 · rank · 노드 · Pod) → `init.dns`(DynamoDB 주소 이름 풀이 시간, 별도 스레드라 init을 막지 않음) → 요청마다 `init.ddb_call`(요청 · 시도 번호 · 걸린 ms · 성공 여부 · 오류 종류) → 우리 재시도 직전 `init.ddb_retry`(오류 종류 · 시작부터 경과 · 다음 대기) · boto 자체 재시도 `init.boto_retry`. 오류 종류: `dns` · `endpoint_connection` · `connect_timeout` · `read_timeout` · `access_denied` · `other`. DynamoDB 클라이언트 제한은 기본 60초 대신 `CKPT_INIT_DDB_CONNECT_TIMEOUT`(5초) · `CKPT_INIT_DDB_READ_TIMEOUT`(10초) · `CKPT_INIT_DDB_MAX_ATTEMPTS`(boto standard 3회). 우리 재시도와 합쳐 최악 약 150초로 `DOWNLOAD_DEADLINE_S` 안.
+
 ckpt-init 다운로드 감시 (GPU-263, `ckpt/download_watch.py`): EKS Kueue는 입장 뒤 `waitForPodsReady` 20분(11/23 GPU-264로 10분 → 20분) 안에 Pod 전부 Ready를 요구하고, 그 안에 다운로드 · 이미지 pull · 시작이 모두 들어간다(GPU-256). 다운로드가 길면 Kueue가 이유 없이 내리므로, ckpt-init이 받은 바이트(boto3 Callback)를 5초마다 보고 스스로 판단한다. 다운로드 시작 30초(`DOWNLOAD_WARMUP_SECONDS`) 뒤부터 예상 남은 시간 = 남은 바이트 ÷ 지금까지 속도:
 
 | 판정 | 기준 | 동작 |
