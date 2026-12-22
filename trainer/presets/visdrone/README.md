@@ -30,6 +30,17 @@ python prepare.py --downloads /path/downloads --output /path/v3
 python publish.py --root /path/v3 --bucket devoops-prod-ckpt-947027666399-us-east-2 --prefix datasets/yolo26n-visdrone/v3/ --profile devoops
 ```
 
+시연용 v4는 `--layout demo`로 만든다. train · valid(val 548장) · test(test-dev 1,610장) 세 분할로 나누고, `code/train.py`에는
+`demo_train.py`를 넣는다(학습 전후 비교 없음 · 세대 1 랭크 1에서 첫 step 15분 뒤 Xid 43 한 번). downloads에 `VisDrone2019-DET-test-dev.zip`이 더 필요하다.
+S3에는 train만 올린다. valid · test는 `/path/v4-local/data`에 따로 쓰고 manifest에 넣지 않는다. 학습 Pod는 manifest의 파일을
+시작할 때마다 전부 받으므로, 시연 학습에서 쓰지 않는 분할을 올리면 처음 시작과 복구 때마다 받는 시간만 늘어난다.
+모델 묶음은 v3와 같은 바이트다. Backend `named_datasets`의 `yolo-demo`만 v4를 가리키고 `yolo`는 v3 그대로 둔다.
+
+```sh
+python prepare.py --downloads /path/downloads --output /path/v4 --layout demo
+python publish.py --root /path/v4 --bucket devoops-prod-ckpt-947027666399-us-east-2 --prefix datasets/yolo26n-visdrone/v4/ --profile devoops
+```
+
 SHA256·크기·원본 장수를 검증한다. 각 객체를 S3에 올린 뒤 크기·SHA256 메타데이터를 확인하고 manifest를 마지막에 조건부 생성한다.
 main PR의 `## 릴리스 노트`에는 `<type>: 요약`과 `Refs: GPU-n` 항목만 넣고, 그 섹션 안에 별도 설명 문장을 덧붙이지 않는다.
 
